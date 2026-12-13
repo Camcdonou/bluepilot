@@ -130,7 +130,7 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
     `saved_capture` record per brake press.
 - One drive on B1–B4 (daemon md5 `c8ec0e2e…`, B4 on, 2026-12-13): 3/3 restores, the `Res` premise held, no
   pedal after any suppressed far lead; 4 fast reversals in one lead-following stretch, which the run-10 fixes
-  address. The run-10 fixes (md5 `642acd96…`) are not yet on the truck.
+  address. The run-10 fixes (md5 `642acd96…`) run on the truck since 2026-12-13 with B4 on, not yet driven.
 - Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
 
 ## Validation
