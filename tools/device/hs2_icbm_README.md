@@ -126,7 +126,7 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
     0.5 s costs one 1 mph `Set−`/`Set+` round trip; the owner accepts that.
   - **B2/B3:** speed-band table (`--gap-band-edges`, `--gap-band-bars`), highway default now 2 bars.
   - **B4 (off by default):** `--enable-saved-restore`, see the feature table.
-- The author's truck runs this branch tip (daemon md5 `c8ec0e2e…`) since 2026-12-13 with B4 **off**, and has not yet been driven on it. Before that it ran the B0 instrumentation revision (md5 `670b7851…`).
+- The author's truck runs this branch tip (daemon md5 `c8ec0e2e…`) since 2026-12-13 with B4 **on** (`--enable-saved-restore`), and has not yet been driven on it. Before that it ran the B0 instrumentation revision (md5 `670b7851…`).
 - Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
 
 ## Validation
