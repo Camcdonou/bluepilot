@@ -360,6 +360,7 @@ class DaemonConfig:
     gap_hwy_min_mph: float = 55.0
     gap_hysteresis_mph: float = 5.0
     gap_min_change_mph: float = 15.0  # B1: no gap presses while crawling to a stop
+    gap_min_change_hyst_mph: float = 3.0  # B1 fix: resume only at >= floor + this after a dip below it
     gap_band_persist_s: float = 8.0
     gap_change_cooldown_s: float = 10.0
     gap_press_interval_s: float = 0.45
@@ -656,6 +657,17 @@ class BoundedButtonTransport:
         self._standstill_lead_d_m = None
         self.arbitrator.reset()
 
+    def _reduction_pending(self, now: float) -> bool:
+        """True while a slowdown is in progress, including before the ratchet has latched.
+
+        B1 debounces the latch by `hold_latch_persist_s`, so "a hold exists" is the wrong test for a
+        driver override: an active *or recent* reduction is the slowdown the driver is overriding.
+        Used by both driver-override sites (physical Set+ and gas) so they cannot drift apart.
+        """
+        return self.hold_target_mph is not None or (
+            now - self.last_reduction_t
+        ) <= (self.cfg.hold_latch_persist_s + self.cfg.hold_latch_gap_tol_s)
+
     def _reconcile_cluster_ack(self, cluster_mph: int, now: float) -> None:
         """Clear owed credits ONLY on observed cluster speed movement."""
         if self.last_cluster_mph is None:
@@ -719,13 +731,7 @@ class BoundedButtonTransport:
             self._clear_credits()
             self.driver_yield_until = max(self.driver_yield_until, snap.now + self.cfg.driver_yield_s)
             if "set_inc" in snap.physical_rx_buttons:
-                # A driver Set+ must be honoured even before the ratchet has latched (B1 debounces the
-                # latch by 0.5 s, so "hold exists" is the wrong test): treat an active *or recent*
-                # reduction as the slowdown the driver is overriding.
-                reduction_pending = self.hold_target_mph is not None or (
-                    snap.now - self.last_reduction_t
-                ) <= (self.cfg.hold_latch_persist_s + self.cfg.hold_latch_gap_tol_s)
-                if reduction_pending:
+                if self._reduction_pending(snap.now):
                     self.override_slowdown_event = True
                 self._sync_saved_mode = "inc"
                 if snap.cluster_mph >= self.cfg.floor_mph:
@@ -754,9 +760,13 @@ class BoundedButtonTransport:
         if snap.brake_pressed or snap.gas_pressed:
             self._clear_credits()
             self.driver_yield_until = max(self.driver_yield_until, snap.now + self.cfg.driver_yield_s)
-            if snap.gas_pressed and self.hold_target_mph is not None:
+            # Same predicate as physical Set+: gas inside the 0.5 s latch window must also win, or the
+            # slowdown resumes Set- once the yield expires (audit AUDIT-20261213-ICBM-B1B4-01 finding 2).
+            if snap.gas_pressed and self._reduction_pending(snap.now):
                 self.override_slowdown_event = True
                 self.hold_target_mph = None
+                self._lower_candidate_target = None
+                self._lower_candidate_since = 0.0
             self.last_cluster_mph = snap.cluster_mph
             return ActionCommand(
                 button=None,
@@ -860,9 +870,15 @@ class BoundedButtonTransport:
                     # with it, a ramp ratchets in <= 0.5 s steps and a dip still needs to persist.
                     self._lower_candidate_target = self.hold_target_mph
                     self._lower_candidate_since = snap.now
-            elif self.hold_target_mph is not None and decision.target_mph >= self.hold_target_mph + 6 and (snap.now - self.last_tx_t) >= 2.0:
-                # Only relax mid-event if demand genuinely rises >= 6 mph and settled for >= 2 s
-                self.hold_target_mph = decision.target_mph
+            else:
+                # Demand is at or above the hold: no deeper value is pending. Discard the window, or it
+                # ages while demand sits at the hold and a later one-tick dip latches at once (audit
+                # AUDIT-20261213-ICBM-B1B4-01 finding 1).
+                self._lower_candidate_target = None
+                self._lower_candidate_since = 0.0
+                if self.hold_target_mph is not None and decision.target_mph >= self.hold_target_mph + 6 and (snap.now - self.last_tx_t) >= 2.0:
+                    # Only relax mid-event if demand genuinely rises >= 6 mph and settled for >= 2 s
+                    self.hold_target_mph = decision.target_mph
         else:
             # Clear driver slowdown override once the underlying slowdown event finishes
             self.override_slowdown_event = False
@@ -1098,6 +1114,7 @@ class DynamicGapController:
         self._active_target_bar: int | None = None
         self._presses_in_transition: int = 0
         self._last_press_t: float = -1e9
+        self._below_gap_floor: bool = False
 
     def reset(self) -> None:
         self.speed_band = None
@@ -1108,6 +1125,7 @@ class DynamicGapController:
         self._driver_pause_until = -1e9
         self._active_target_bar = None
         self._presses_in_transition = 0
+        self._below_gap_floor = False
 
     def _update_speed_band(self, v_mph: float, now: float) -> int:
         c_max = self.cfg.gap_city_max_mph
@@ -1185,7 +1203,18 @@ class DynamicGapController:
         rain_active = snap.now < self._rain_until
         # B1: no follow-gap changes while rolling to a stop. Band and rain tracking above keep
         # running, so re-accelerating resumes with a correct band and no stale transition.
+        # Hysteresis: once below the floor, stay out until floor + hyst, so 14-16 mph traffic does not
+        # flap. An abandoned transition starts the normal quiet cooldown; resetting the press count
+        # without one let every floor crossing restart it and bypassed the 6-press cap (audit
+        # AUDIT-20261213-ICBM-B1B4-01 finding 5).
         if v_mph < self.cfg.gap_min_change_mph:
+            self._below_gap_floor = True
+        elif v_mph >= self.cfg.gap_min_change_mph + self.cfg.gap_min_change_hyst_mph:
+            self._below_gap_floor = False
+        if self._below_gap_floor:
+            if self._presses_in_transition > 0:
+                self._next_change_allowed_t = max(self._next_change_allowed_t,
+                                                  snap.now + self.cfg.gap_change_cooldown_s)
             self._active_target_bar = None
             self._presses_in_transition = 0
             self.desired_bar = None

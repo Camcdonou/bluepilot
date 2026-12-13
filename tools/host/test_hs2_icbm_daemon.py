@@ -802,5 +802,108 @@ class TestB1Behaviour(unittest.TestCase):
         self.assertEqual(cmd.button, "gap_toggle")
 
 
+class TestB1AuditFixes(unittest.TestCase):
+    """Regressions for AUDIT-20261213-ICBM-B1B4-01 findings 1, 2, 3 and 5."""
+
+    @staticmethod
+    def _mtsc(now: float, tgt_mph: float | None, cluster_mph: int = 45, **kw) -> d.VehicleSnapshot:
+        if tgt_mph is None:
+            return make_snap(now=now, cluster_mph=cluster_mph, **kw)
+        return make_snap(now=now, cluster_mph=cluster_mph, scc_map_enabled=True, scc_map_active=True,
+                         scc_map_v_target_ms=tgt_mph * d.MPH_TO_MS, **kw)
+
+    def test_single_tick_after_latch_never_ratchets(self) -> None:
+        """Findings 1 + 3: a one-tick dip must not latch however long the hold has been sitting.
+
+        The original test dipped 0.4 s after the latch, inside the re-opened window, so it could not see
+        the window aging while demand sat at the hold. Sweep the delay across and well past 0.5 s.
+        """
+        for delay in (0.2, 0.4, 0.6, 1.0, 2.0, 5.0):
+            with self.subTest(delay_after_latch_s=delay):
+                cfg = d.DaemonConfig(enable_alpha_hint=False, max_burst=99, set_minus_interval_s=0.05)
+                tr = d.BoundedButtonTransport(cfg)
+                tr.step(self._mtsc(0.0, None))
+                t, latch_t = 0.0, None
+                while latch_t is None:
+                    t = round(t + 0.05, 2)
+                    tr.step(self._mtsc(t, 38))
+                    if tr.hold_target_mph == 38:
+                        latch_t = t
+                while t < round(latch_t + delay - 0.05, 2):
+                    t = round(t + 0.05, 2)
+                    tr.step(self._mtsc(t, 38))
+                tr.step(self._mtsc(round(t + 0.05, 2), 34))   # one 50 ms tick, above the 31 mph curve cap
+                self.assertEqual(tr.hold_target_mph, 38)
+
+    def test_sustained_dip_after_long_hold_still_latches(self) -> None:
+        """The fix must not stop a real second step from latching."""
+        cfg = d.DaemonConfig(enable_alpha_hint=False, max_burst=99, set_minus_interval_s=0.05)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(self._mtsc(0.0, None))
+        t = 0.0
+        while t < 4.0:
+            t = round(t + 0.05, 2)
+            tr.step(self._mtsc(t, 38))
+        self.assertEqual(tr.hold_target_mph, 38)
+        for _ in range(12):   # 0.6 s at 34
+            t = round(t + 0.05, 2)
+            tr.step(self._mtsc(t, 34))
+        self.assertEqual(tr.hold_target_mph, 34)
+
+    def test_gas_inside_window_sets_override(self) -> None:
+        """Finding 2: the gas twin of test_physical_set_plus_inside_window_sets_override."""
+        cfg = d.DaemonConfig(enable_alpha_hint=False, max_burst=99, set_minus_interval_s=0.05)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(self._mtsc(0.1, None))
+        for i in range(4):  # reduction active, hold not yet latched (0.5 s window)
+            tr.step(self._mtsc(0.2 + i * 0.1, 35))
+        self.assertIsNone(tr.hold_target_mph)
+        tr.step(self._mtsc(0.7, 35, gas_pressed=True))
+        self.assertTrue(tr.override_slowdown_event)
+
+    def test_gas_inside_window_never_resumes_set_minus(self) -> None:
+        """Finding 2, end to end: after the gas yield expires, recover to saved; never pull back down."""
+        cfg = d.DaemonConfig(enable_alpha_hint=False)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(self._mtsc(0.0, None))
+        clus, t, acks = 45, 0.0, []
+        buttons = []
+        while t < 6.0:
+            t = round(t + 0.05, 2)
+            for a in [a for a in acks if a[0] <= t]:
+                clus += a[1]
+                acks.remove(a)
+            cmd = tr.step(self._mtsc(t, 36, cluster_mph=clus, gas_pressed=0.45 <= t < 0.9))
+            if cmd.button in ("set_dec", "set_inc"):
+                buttons.append((t, cmd.button))
+                acks.append((t + 0.25, -1 if cmd.button == "set_dec" else 1))
+        self.assertNotIn("set_dec", [b for tt, b in buttons if tt >= 0.9])
+        self.assertEqual(clus, 45)
+
+    def test_gap_floor_crossings_cannot_bypass_press_cap(self) -> None:
+        """Finding 5: 14.5 <-> 15.5 mph every second with a truck that ignores presses.
+
+        Before the fix every crossing restarted the transition: 78 presses in 60 s against 12 for the
+        same truck at a steady 15.5 mph, where the 6-press cap and its 30 s cooldown engage.
+        """
+        gc = d.DynamicGapController(d.DaemonConfig(enable_dynamic_gap=True))
+        presses, t = 0, 0.0
+        while t < 60.0:
+            v = 15.5 if int(t) % 2 == 0 else 14.5
+            if gc.step(make_snap(now=t, v_mph=v, cluster_mph=20, gap_bars=1, wiper_stat=4)) is not None:
+                presses += 1
+            t = round(t + 0.05, 2)
+        self.assertLessEqual(presses, 6)
+
+    def test_gap_floor_hysteresis(self) -> None:
+        """Below 15 mph stops presses; they resume only at >= 18 mph (15 + 3)."""
+        gc = d.DynamicGapController(d.DaemonConfig(enable_dynamic_gap=True, gap_change_cooldown_s=0.0))
+        self.assertIsNone(gc.step(make_snap(now=1.0, v_mph=12.0, cluster_mph=20, gap_bars=3, wiper_stat=4)))
+        self.assertIsNone(gc.step(make_snap(now=2.0, v_mph=17.0, cluster_mph=20, gap_bars=3, wiper_stat=4)))
+        cmd = gc.step(make_snap(now=3.0, v_mph=18.0, cluster_mph=20, gap_bars=3, wiper_stat=4))
+        self.assertIsNotNone(cmd)
+        self.assertEqual(cmd.button, "gap_toggle")
+
+
 if __name__ == "__main__":
     unittest.main()

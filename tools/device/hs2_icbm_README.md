@@ -121,6 +121,11 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
 - This branch carries the **post-B1** daemon: TTC gate, per-target ratchet persistence, and the 15 mph
   gap floor. It is **not road-validated** and is under review — the ratchet change in particular has not
   been driven.
+- The B1 review found three defects in that revision, fixed here with regression tests: a one-tick dip
+  could still latch once the hold had sat for more than 0.5 s; the gas pedal inside the 0.5 s latch window
+  no longer overrode the slowdown; and speed hovering around 15 mph restarted gap transitions, bypassing
+  the 6-press cap (the floor now has 3 mph of hysteresis). A short dip still costs one `Set−`/`Set+` round
+  trip; whether that is acceptable is an open design question.
 - The vehicle currently runs the **B0 instrumentation** revision (md5 `670b7851…`): identical control
   behaviour to the previously validated build, plus per-tick candidate records and extra JSONL fields.
 - Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
