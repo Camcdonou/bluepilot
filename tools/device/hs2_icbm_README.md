@@ -17,8 +17,9 @@ It transmits frames on a safety-relevant bus. Read the whole page before running
 | Curve exit | 3.0 s hold + < 0.75 m/s² lateral-g gate, then `Set+` recovery to the saved speed |
 | Lead pre-braking | `radarState` closing-rate estimate → early `Set-` steps before a real stop |
 | Standstill resume | forwards `carControl.cruiseControl.resume` / lead-departure onto the `Res+` button |
-| Dynamic follow gap | cycles the `Gap` button from speed bands + rain (wiper status) + same-speed close cut-in |
+| Dynamic follow gap | cycles the `Gap` button from speed bands + rain (wiper status) + same-speed close cut-in. Bands split at 35 / 55 mph; default bars city 1, suburban 2, highway 2 (`--gap-band-edges`, `--gap-band-bars`); rain adds 1, so a wet highway is 3 bars |
 | Anti-chatter | one downward ratchet per event, min drop / entry persistence / flicker-gap filters, monotonic recovery |
+| Speed memory after a brake (opt-in, `--enable-saved-restore`) | if you brake while the daemon has lowered the set speed, the Ford remembers the lowered value; a `Res` within 180 s climbs back to the speed you had set. A `Set+` engage still means "set my current speed". Off by default; not road-validated |
 
 ## Hardware
 
@@ -118,16 +119,14 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
 
 ## Status of this copy
 
-- This branch carries the **post-B1** daemon: TTC gate, per-target ratchet persistence, and the 15 mph
-  gap floor. It is **not road-validated** and is under review — the ratchet change in particular has not
-  been driven.
-- The B1 review found three defects in that revision, fixed here with regression tests: a one-tick dip
-  could still latch once the hold had sat for more than 0.5 s; the gas pedal inside the 0.5 s latch window
-  no longer overrode the slowdown; and speed hovering around 15 mph restarted gap transitions, bypassing
-  the 6-press cap (the floor now has 3 mph of hysteresis). A short dip still costs one `Set−`/`Set+` round
-  trip; whether that is acceptable is an open design question.
-- The vehicle currently runs the **B0 instrumentation** revision (md5 `670b7851…`): identical control
-  behaviour to the previously validated build, plus per-tick candidate records and extra JSONL fields.
+- This branch carries batches **B1–B4**, none of them road-validated and none externally reviewed in this form:
+  - **B1:** time-to-contact gate on lead pre-braking (18 s), a debounced downward ratchet, and no gap presses
+    below 15 mph (3 mph hysteresis). Review fixes included: a one-tick dip can no longer latch, gas inside the
+    latch window overrides the slowdown, and floor crossings cannot bypass the 6-press cap. A dip shorter than
+    0.5 s costs one 1 mph `Set−`/`Set+` round trip; the owner accepts that.
+  - **B2/B3:** speed-band table (`--gap-band-edges`, `--gap-band-bars`), highway default now 2 bars.
+  - **B4 (off by default):** `--enable-saved-restore`, see the feature table.
+- The vehicle ran the **B0 instrumentation** revision (md5 `670b7851…`) before this branch tip.
 - Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
 
 ## Validation

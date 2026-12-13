@@ -332,6 +332,13 @@ class DaemonConfig:
     enable_antisurge: bool = False
     enable_auto_resume: bool = False
     enable_dynamic_gap: bool = False
+    # B4 (opt-in): after a brake while the daemon had lowered the Ford's set speed, a Res engage climbs
+    # back to the driver's pre-slowdown speed instead of the lowered one the Ford remembers.
+    enable_saved_restore: bool = False
+    saved_restore_min_gap_mph: int = 2       # capture only if the daemon had lowered the set speed this much
+    saved_restore_expiry_s: float = 180.0
+    saved_restore_res_window_s: float = 1.0  # the engage must follow a physical Res within this
+    saved_restore_cluster_tol_mph: int = 1   # ...and land on the set speed the Ford showed while disengaged
     # AlphaEarlyHint tuning
     alpha_hint_min_v_mph: float = 25.0
     alpha_hint_drop_mph: float = 4.0
@@ -356,8 +363,11 @@ class DaemonConfig:
     auto_resume_lead_d_open_m: float = 1.0
     auto_resume_cooldown_s: float = 1.5
     # Dynamic follow-gap tuning (Phase 4)
-    gap_city_max_mph: float = 35.0
-    gap_hwy_min_mph: float = 55.0
+    # B2: band edges (city|suburban, suburban|highway) and the bar for each of the three bands. This is
+    # the durable interface a later Param would write. Exactly two edges: the band machine below is a
+    # two-edge, three-band implementation.
+    gap_band_edges_mph: tuple[float, float] = (35.0, 55.0)
+    gap_band_bars: tuple[int, int, int] = (1, 2, 2)  # B3: highway 3 -> 2 bars (owner: "too large on the highway")
     gap_hysteresis_mph: float = 5.0
     gap_min_change_mph: float = 15.0  # B1: no gap presses while crawling to a stop
     gap_min_change_hyst_mph: float = 3.0  # B1 fix: resume only at >= floor + this after a dip below it
@@ -633,6 +643,13 @@ class BoundedButtonTransport:
         # than a stale value from the previous tick.
         self.last_decision: TargetDecision | None = None
         self._saved_src: str = "none"
+        # B4 memory. Survives reset(): it exists only between a captured brake and the next engage.
+        self._mem_mph: int | None = None
+        self._mem_cluster_mph: int | None = None
+        self._mem_t: float = -1e9
+        self._last_res_rx_t: float = -1e9
+        # One-shot records for the JSONL emitter, rebuilt every step(); never read back by control code.
+        self.events: list[dict[str, Any]] = []
 
     def _clear_credits(self) -> None:
         self.pending_dec = 0
@@ -656,6 +673,50 @@ class BoundedButtonTransport:
         self._standstill_since = None
         self._standstill_lead_d_m = None
         self.arbitrator.reset()
+
+    def _clear_memory(self, reason: str) -> None:
+        if self._mem_mph is not None:
+            self.events.append({"event": "saved_memory_cleared", "reason": reason, "mem_mph": self._mem_mph})
+        self._mem_mph = None
+        self._mem_cluster_mph = None
+        self._mem_t = -1e9
+
+    def _maybe_capture_memory(self, snap: VehicleSnapshot) -> None:
+        """On a brake while engaged: remember the driver's speed if the daemon had lowered the set speed.
+
+        cluster below saved can only be the daemon's doing -- a driver Set- moves saved with it -- so the
+        Ford's own memory now holds the lowered value (E4a, t = 1052.72: 38 -> 22). No capture when the
+        cluster is at saved (E4c): the Ford already remembers the right speed and Res restores it.
+        """
+        if not self.cfg.enable_saved_restore or not snap.brake_pressed or self.v_cruise_saved_mph is None:
+            return
+        if self.v_cruise_saved_mph - snap.cluster_mph < self.cfg.saved_restore_min_gap_mph:
+            return
+        self._mem_mph = self.v_cruise_saved_mph
+        self._mem_cluster_mph = snap.cluster_mph
+        self._mem_t = snap.now
+        self.events.append({"event": "saved_capture", "mem_mph": self._mem_mph,
+                            "cluster_mph": snap.cluster_mph, "v_mph": round(snap.v_ego_ms * MS_TO_MPH, 1)})
+
+    def _consume_memory_on_engage(self, snap: VehicleSnapshot) -> None:
+        """First engaged tick after a capture: restore only on a Res engage that landed where expected."""
+        mem, mem_cluster = self._mem_mph, self._mem_cluster_mph
+        res_engage = (snap.now - self._last_res_rx_t) <= self.cfg.saved_restore_res_window_s
+        landed = mem_cluster is not None and abs(snap.cluster_mph - mem_cluster) <= self.cfg.saved_restore_cluster_tol_mph
+        worth_it = mem is not None and mem >= snap.cluster_mph + self.cfg.saved_restore_min_gap_mph
+        if res_engage and landed and worth_it:
+            self.v_cruise_saved_mph = mem
+            self._saved_src = "memory"
+            # Prime the ACK baseline so the engage jump is never read as a driver drop/raise.
+            self.last_cluster_mph = snap.cluster_mph
+            self.events.append({"event": "saved_restore", "mem_mph": mem, "cluster_mph": snap.cluster_mph,
+                                "engage_button": "res"})
+            self._mem_mph = None
+            self._mem_cluster_mph = None
+            self._mem_t = -1e9
+            return
+        why = "set_engage" if not res_engage else ("res_landed_elsewhere" if not landed else "nothing_to_restore")
+        self._clear_memory(f"engage_without_restore:{why}")
 
     def _reduction_pending(self, now: float) -> bool:
         """True while a slowdown is in progress, including before the ratchet has latched.
@@ -726,6 +787,9 @@ class BoundedButtonTransport:
 
     def step(self, snap: VehicleSnapshot) -> ActionCommand:
         self.last_decision = None
+        self.events = []
+        if self._mem_mph is not None and (snap.now - self._mem_t) > self.cfg.saved_restore_expiry_s:
+            self._clear_memory("expired")
         # 0. Hardware-clean physical steering-wheel button override on /dev/ttyACM0 RX
         if snap.physical_rx_buttons:
             self._clear_credits()
@@ -734,16 +798,24 @@ class BoundedButtonTransport:
                 if self._reduction_pending(snap.now):
                     self.override_slowdown_event = True
                 self._sync_saved_mode = "inc"
-                if snap.cluster_mph >= self.cfg.floor_mph:
+                # Only while engaged: disengaged, the cluster shows the Ford's remembered set speed, and a
+                # Set+ there engages at *current* speed (E4c: cluster read 45, engaged at 21). Writing the
+                # remembered value into saved would make the daemon click back up to it if the engage tick
+                # arrived before a disengaged tick reset saved.
+                if snap.cruise_enabled and snap.cluster_mph >= self.cfg.floor_mph:
                     self.v_cruise_saved_mph = max(self.v_cruise_saved_mph or snap.cluster_mph, snap.cluster_mph)
                     self._saved_src = "driver"
             elif "set_dec" in snap.physical_rx_buttons:
                 self._sync_saved_mode = "dec"
-                if snap.cluster_mph >= self.cfg.floor_mph:
+                if snap.cruise_enabled and snap.cluster_mph >= self.cfg.floor_mph:
                     self.v_cruise_saved_mph = snap.cluster_mph
                     self._saved_src = "driver"
             elif "cancel" in snap.physical_rx_buttons or "btn_on_off" in snap.physical_rx_buttons:
+                # Cancel / cruise off is the driver discarding the speed: a later Res must not resurrect it.
+                self._clear_memory("cancel" if "cancel" in snap.physical_rx_buttons else "cruise_off")
                 self.reset()
+            if "res" in snap.physical_rx_buttons:
+                self._last_res_rx_t = snap.now
             return ActionCommand(
                 button=None,
                 reason=f"physical_rx_yield:{','.join(snap.physical_rx_buttons)}",
@@ -753,11 +825,17 @@ class BoundedButtonTransport:
 
         # 1. Disengaged or invalid cluster speed -> reset cleanly
         if not snap.cruise_enabled or snap.cluster_mph < self.cfg.floor_mph:
+            if snap.cruise_enabled is False and self.v_cruise_saved_mph is not None:
+                self._maybe_capture_memory(snap)  # brake and disengage seen on the same tick
+            elif self._mem_mph is not None and snap.cluster_mph >= self.cfg.floor_mph:
+                # While disengaged the cluster shows the set speed the Ford remembers; Res resumes to it.
+                self._mem_cluster_mph = snap.cluster_mph
             self.reset()
             return ActionCommand(button=None, reason="cruise_not_engaged", target_mph=snap.cluster_mph)
 
         # 2. Brake or gas pedal override -> immediate driver priority
         if snap.brake_pressed or snap.gas_pressed:
+            self._maybe_capture_memory(snap)
             self._clear_credits()
             self.driver_yield_until = max(self.driver_yield_until, snap.now + self.cfg.driver_yield_s)
             # Same predicate as physical Set+: gas inside the 0.5 s latch window must also win, or the
@@ -775,7 +853,15 @@ class BoundedButtonTransport:
                 saved_mph=self.v_cruise_saved_mph or snap.cluster_mph,
             )
 
-        # 3. Latch initial saved speed on fresh engage
+        # 3. Latch initial saved speed on fresh engage. Memory only exists between a capture and the next
+        # engage, so its presence marks this as the first engaged tick (a disengaged physical Set+ can
+        # pre-fill v_cruise_saved_mph, so "saved is None" alone would miss that engage).
+        if self._mem_mph is not None:
+            if self.v_cruise_saved_mph is None:
+                self.v_cruise_saved_mph = snap.cluster_mph
+                self._saved_src = "cluster"
+                self.last_cluster_mph = snap.cluster_mph
+            self._consume_memory_on_engage(snap)
         if self.v_cruise_saved_mph is None:
             self.v_cruise_saved_mph = snap.cluster_mph
             self._saved_src = "cluster"
@@ -1090,10 +1176,34 @@ def decode_18a_gap(data: bytes) -> tuple[bool, int]:
     return popup_open, (bars if 1 <= bars <= 4 else 0)
 
 
+def validate_gap_bands(edges: tuple[float, ...], bars: tuple[int, ...], hysteresis_mph: float) -> None:
+    """Raise ValueError unless (edges, bars) is a table the two-edge band machine can run."""
+    if len(edges) != 2:
+        raise ValueError(f"gap band edges: need exactly 2, got {len(edges)}")
+    if len(bars) != 3:
+        raise ValueError(f"gap band bars: need exactly 3, got {len(bars)}")
+    if not all(1 <= int(b) <= 4 and int(b) == b for b in bars):
+        raise ValueError(f"gap band bars must be integers 1..4, got {bars}")
+    lo, hi = edges
+    if not 0.0 < lo < hi:
+        raise ValueError(f"gap band edges must be positive and ascending, got {edges}")
+    # Closer than 2x hysteresis and the 1->3 / 3->1 branches can skip the middle band entirely.
+    if hi - lo < 2.0 * hysteresis_mph:
+        raise ValueError(f"gap band edges {edges} must be >= 2 x hysteresis ({hysteresis_mph:g} mph) apart")
+
+
+def parse_gap_band_arg(text: str, kind: type) -> tuple:
+    try:
+        return tuple(kind(x) for x in text.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected comma-separated {kind.__name__}s, got {text!r}") from exc
+
+
 class DynamicGapController:
     """Closed-loop Phase 4 dynamic ACC follow-gap controller via 0x083 gap_toggle + 0x18A readout.
 
-    - City (<=35 mph): Bar 1; Suburban (35..55 mph): Bar 2; Highway (>=55 mph): Bar 3
+    - Three speed bands split at `gap_band_edges_mph` (default 35 / 55 mph), each mapped to a bar by
+      `gap_band_bars` (default city 1, suburban 2, highway 3)
       with +-5 mph hysteresis and 8 s persistence to keep the cluster popup quiet.
     - Rain (active front wipers): +1 bar (capped at Bar 4), held for 45 s between wipes.
     - Highway same-speed close cut-in (>=50 mph, d<22 m, |vEgo-vLead|<=3 mph):
@@ -1102,6 +1212,7 @@ class DynamicGapController:
     """
 
     def __init__(self, cfg: DaemonConfig):
+        validate_gap_bands(cfg.gap_band_edges_mph, cfg.gap_band_bars, cfg.gap_hysteresis_mph)
         self.cfg = cfg
         self.speed_band: int | None = None
         self.desired_bar: int | None = None
@@ -1128,8 +1239,7 @@ class DynamicGapController:
         self._below_gap_floor = False
 
     def _update_speed_band(self, v_mph: float, now: float) -> int:
-        c_max = self.cfg.gap_city_max_mph
-        h_min = self.cfg.gap_hwy_min_mph
+        c_max, h_min = self.cfg.gap_band_edges_mph
         hyst = self.cfg.gap_hysteresis_mph
 
         if self.speed_band is None:
@@ -1219,7 +1329,8 @@ class DynamicGapController:
             self._presses_in_transition = 0
             self.desired_bar = None
             return None
-        base_target = min(4, band + (1 if rain_active else 0))
+        band_bar = self.cfg.gap_band_bars[band - 1]
+        base_target = min(4, band_bar + (1 if rain_active else 0))
 
         # Check highway same-speed close cut-in trigger
         lead_mph = snap.lead_v_ms * MS_TO_MPH
@@ -1271,7 +1382,7 @@ class DynamicGapController:
 
         self._last_press_t = snap.now
         self._presses_in_transition += 1
-        why = "cutin_drop" if cutin_active else ("rain_boost" if rain_active else f"band_{band}")
+        why = "cutin_drop" if cutin_active else ("rain_boost" if rain_active else f"band_{band}_bar_{band_bar}")
         return ActionCommand(
             button="gap_toggle",
             reason=f"gap_{snap.gap_bars}_to_{desired}:{why}",
@@ -1319,10 +1430,16 @@ def run_daemon(args: argparse.Namespace) -> int:
         enable_lead_prebrake=args.enable_lead_prebrake,
         enable_antisurge=args.enable_antisurge,
         enable_auto_resume=args.enable_auto_resume,
+        enable_saved_restore=args.enable_saved_restore,
         enable_dynamic_gap=args.enable_dynamic_gap,
+        gap_band_edges_mph=args.gap_band_edges,
+        gap_band_bars=args.gap_band_bars,
     )
     transport = BoundedButtonTransport(cfg)
-    gap_ctrl = DynamicGapController(cfg)
+    try:
+        gap_ctrl = DynamicGapController(cfg)
+    except ValueError as exc:
+        raise SystemExit(f"Refusing to start: {exc}")
     link = SlcanHs2Link(port=port, dry_run=dry_run, delay_ms=args.delay_ms)
 
     running = True
@@ -1427,6 +1544,10 @@ def run_daemon(args: argparse.Namespace) -> int:
             )
 
             cmd = transport.step(snap)
+            if log_fp and transport.events:
+                for ev in transport.events:
+                    log_fp.write(json.dumps({"t": round(now - t_start, 3), **ev}) + "\n")
+                log_fp.flush()
             dec = transport.last_decision
             # B0: per-tick candidate observation. Deliberately NOT re-derived here — the payload comes
             # from the single compute() call inside step(), so the emitter cannot drift from the predicate.
@@ -1550,7 +1671,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable-lead-prebrake", action="store_true", help="Enable Phase 3 smooth lead pre-braking")
     p.add_argument("--enable-antisurge", action="store_true", help="Enable Phase 3B lane-change anti-surge")
     p.add_argument("--enable-auto-resume", action="store_true", help="Enable Phase 4 standstill Res+ auto-resume")
+    p.add_argument("--enable-saved-restore", action="store_true",
+                   help="B4: after braking during a daemon slowdown, Res climbs back to the pre-slowdown speed")
     p.add_argument("--enable-dynamic-gap", action="store_true", help="Enable Phase 4 dynamic ACC follow-gap switching")
+    p.add_argument("--gap-band-edges", type=lambda s: parse_gap_band_arg(s, float),
+                   default=DaemonConfig.gap_band_edges_mph,
+                   help="city|suburban and suburban|highway edges in mph (default: 35,55)")
+    p.add_argument("--gap-band-bars", type=lambda s: parse_gap_band_arg(s, int),
+                   default=DaemonConfig.gap_band_bars,
+                   help="follow-gap bar for city,suburban,highway, each 1..4 (default: 1,2,3)")
     return p
 
 
