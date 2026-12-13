@@ -1,0 +1,134 @@
+# Standalone HS2 CAN ICBM — 2025 Ford Maverick on BluePilot `bp-7.1-tron`
+
+A zero-patch implementation of intelligent cruise-button management (ICBM) for a 2025 Maverick
+XLT running BluePilot `bp-7.1-tron`. The truck ships ACC with no curve slow-down and no automated
+follow-distance change. This daemon adds both **without editing `/data/openpilot`**: it presses the
+steering column's own cruise buttons on the HS2 CAN bus, so stock Ford ACC and AEB stay 100% in
+control of the throttle and brakes.
+
+Nothing here is endorsed by, affiliated with, or supported by BluePilot, sunnypilot, or comma.ai.
+It transmits frames on a safety-relevant bus. Read the whole page before running it live.
+
+## What it does
+
+| feature | mechanism |
+|---|---|
+| Curve slow-down | reads `smartCruiseControl.map/vision.vTarget`, converts a target below the saved set speed into `Set-` clicks |
+| Curve exit | 3.0 s hold + < 0.75 m/s² lateral-g gate, then `Set+` recovery to the saved speed |
+| Lead pre-braking | `radarState` closing-rate estimate → early `Set-` steps before a real stop |
+| Standstill resume | forwards `carControl.cruiseControl.resume` / lead-departure onto the `Res+` button |
+| Dynamic follow gap | cycles the `Gap` button from speed bands + rain (wiper status) + same-speed close cut-in |
+| Anti-chatter | one downward ratchet per event, min drop / entry persistence / flicker-gap filters, monotonic recovery |
+
+## Hardware
+
+* Tap **SCCM `C226A` pins 5/6** (`VDB25 GN-OG` / `VDB26 GY-BU`) — HS2 CAN, 500 kbps. Back-probe or
+  Posi-Tap; the connector sits behind the lower steering-column shroud and contains no airbag wiring.
+* Any **isolated `slcan` USB-CAN adapter** (CANable 2.0 class) with the 120 Ω terminator switch OFF.
+* On AGNOS 19.9 the adapter enumerates as `/dev/ttyACM0` via `cdc_acm`; the `comma` user is in
+  `dialout`, so no `sudo` is needed.
+* `0x083` `Steering_Data_FD1` is received at a stable 10.0 Hz — the daemon phase-locks its
+  transmissions to that cadence.
+
+## Params required
+
+The planners only publish a target speed when these are enabled. Set them with `Params().put(..., block=True)`;
+there is no portal UI for the JSON-valued ones.
+
+| param | value | why |
+|---|---|---|
+| `IntelligentCruiseButtonManagement` | `1` | enables the in-tree ICBM gate |
+| `SmartCruiseControlMap` | `1` | map-based curve targets |
+| `SmartCruiseControlVision` | `1` | camera/VTSC curve targets |
+
+The daemon itself needs no other param and writes none.
+
+## `0x083` button bit map (2025 Maverick SCCM)
+
+Idle frame is `00e0000002980000`, 10.0 Hz, 100 ms median period.
+
+| button | byte | mask | notes |
+|---|---|---|---|
+| Cruise On/Off | 4 | `0x40` | `CcButtnOnOffPress` |
+| Set+ | 3 | `0x08` | `CcAslButtnSetIncPress` |
+| Set− | 3 | `0x10` | `CcAslButtnSetDecPress` |
+| Res+ | 3 | `0x02` | `CcAsllButtnResPress` (not `res_inc`) |
+| Cancel | 1 | `0x01` | `CcAslButtnCnclPress` |
+| Follow Gap | 4 | `0x01` | `AccButtnGapTogglePress`, single button that cycles 4→3→2→1 |
+| Lane Centering | 5 | `0x01` | `TjaButtnOnOffPress` |
+
+## Decision pipeline
+
+1. `Set+`/`Set−` are the only actuators; target = `min(saved speed, active vTarget)`, floored at 15 mph.
+2. Curve slowdowns are capped to a 30% drop of the saved speed, so map noise cannot command 15 mph.
+3. A curve entry must exceed a minimum drop, persist, and tolerate a short flicker gap; a downward
+   ratchet keeps one speed through the bend.
+4. Recovery is blocked while lateral acceleration is above the gate, at standstill, or while a lead
+   is limiting; it steps back to the saved speed only.
+5. Every physical button press seen on the bus wins instantly: TX is yielded for 2 s.
+
+## Transport: why a click is not just a frame
+
+The SCCM re-sends its own `0x083` every 100 ms and stomps a synthetic frame that lands too close to
+its idle slot. The daemon therefore waits for a fresh SCCM frame and transmits in the `[12 ms, 35 ms]`
+window after it, guaranteeing ~65–88 ms of clean hold. Measured: frames with ≥39 ms until the next
+idle were acknowledged 36/36; frames within 32 ms of it were dropped 9/9.
+
+Clicks are counted, not assumed: a `Set−` stays owed until `carState.cruiseState.speedCluster`
+actually moves. Timeouts retry, and a dead bus latches instead of silently spinning.
+
+## Safety properties
+
+* `--dry-run` is the default: the adapter is put in hardware listen-only mode, so TX is impossible.
+* Live TX requires **both** `--live-tx` and `--confirm-tx`.
+* Any physical steering-wheel button on the bus aborts TX immediately.
+* Brake or gas pedal, disengagement, or a cluster speed below 15 mph resets state.
+* The daemon never touches throttle, brakes, steering, or the panda firmware.
+
+## Known limits
+
+* It can only move the **ACC set speed**. It cannot brake; a real deceleration still has to come
+  from stock ACC reacting to a lead vehicle.
+* 15 mph floor. Below that the buttons do nothing useful.
+* Requires ACC engaged and a saved set speed; `cruiseState` must be valid.
+* Phantom radar returns, map errors, and the curve-target quality come from the upstream planners,
+  not from this daemon — it trusts their targets, with only the drop cap and lateral-g gate as guards.
+* Follow-gap changes are audible/visible on the cluster; each press pops the gap menu.
+* Not validated on any vehicle other than the author's 2025 Maverick XLT.
+
+## Install and run
+
+```bash
+scp hs2_icbm_daemon.py comma@<device>:~/
+# listen-only smoke test first — zero TX possible
+ssh comma@<device> '/usr/local/venv/bin/python /data/hs2_icbm_daemon.py --dry-run --seconds 30'
+
+# live, all phases, logged to /data
+ssh comma@<device> 'tmux new -d -s hs2_icbm "/usr/local/venv/bin/python /data/hs2_icbm_daemon.py \
+  --live-tx --confirm-tx --no-mtsc --no-alpha-hint \
+  --enable-lead-prebrake --enable-auto-resume --enable-dynamic-gap \
+  --log-jsonl /data/hs2_icbm_live.jsonl 2>&1 | tee /data/hs2_icbm_live.log"'
+```
+
+Host unit tests (no device needed):
+
+```bash
+python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
+```
+
+## Validation
+
+Measured on the author's truck over several daytime drives, stock BluePilot `bp-7.1-tron` with only
+the three Params above:
+
+* 621 button pulses in one 57-minute two-drive sample, 0 transport stalls, 0 dropped-click latches.
+* 4/4 standstill auto-resumes without touching the pedals.
+* Curve slow-downs of 2–7 mph on open-road bends, with no oscillation and no map-triggered dive to the floor.
+* Follow-gap changes tracked speed bands and rain, with the known cosmetic issue that a change can fire
+  while rolling to a stop.
+
+## License
+
+Provided as-is, no warranty, for research use on your own vehicle. The surrounding repo is MIT;
+treat this file the same way. Ford module programming, airbag wiring, and any change to the ACC
+radar or IPMA are out of scope and were never attempted.
