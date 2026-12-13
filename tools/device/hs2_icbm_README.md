@@ -65,7 +65,10 @@ Idle frame is `00e0000002980000`, 10.0 Hz, 100 ms median period.
 3. A curve entry must exceed a minimum drop, persist, and tolerate a short flicker gap; a downward
    ratchet keeps one speed through the bend.
 4. Recovery is blocked while lateral acceleration is above the gate, at standstill, while a lead
-   is limiting, or while closing on a lead inside 18 s time-to-contact; it steps back to the saved speed only.
+   is limiting, or while closing on a lead inside 25 s time-to-contact (pre-braking starts at 18 s, so the
+   two never meet), and for 3 s after the daemon's last `Set−` or closing-lead reading. While a slower lead
+   is closing, recovery climbs only to the lead's speed + 3 mph. It steps back to the saved speed only, and
+   none of this ever delays a `Set−`.
 5. Every physical button press seen on the bus wins instantly: TX is yielded for 2 s.
 
 ## Transport: why a click is not just a frame
@@ -128,9 +131,14 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
   - **B4 (off by default):** `--enable-saved-restore`, see the feature table.
   - **Run-10 fixes:** no `Set+` recovery while closing on a lead inside 18 s time-to-contact; one
     `saved_capture` record per brake press.
+  - **Runs 11–12 fixes (hysteresis):** the recovery hold widened to 25 s, a 3 s wait before any `Set+`
+    after the daemon's last `Set−`, and recovery capped at a closing lead's speed + 3 mph. On the truck
+    since 2026-12-13 (md5 `888449a2…`), not yet driven. A replay of runs 11–12 through this code (96 %
+    of the real presses reproduced) gave 0 reversals vs 9 under the run-10 rules.
 - One drive on B1–B4 (daemon md5 `c8ec0e2e…`, B4 on, 2026-12-13): 3/3 restores, the `Res` premise held, no
   pedal after any suppressed far lead; 4 fast reversals in one lead-following stretch, which the run-10 fixes
-  address. The run-10 fixes (md5 `642acd96…`) run on the truck since 2026-12-13 with B4 on, not yet driven.
+  address. The run-10 fixes (md5 `642acd96…`) run on the truck since 2026-12-13 with B4 on; two drives on
+  them (runs 11–12) still logged 11 fast reversals, all at the single 18 s hold edge.
 - Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
 
 ## Validation

@@ -1231,5 +1231,123 @@ class TestRun10Fixes(unittest.TestCase):
         self.assertEqual([e["event"] for e in events], ["saved_capture"])
         self.assertEqual(tr._mem_mph, 38)
 
+
+class TestRuns11And12Hysteresis(unittest.TestCase):
+    """Runs 11-12 (2026-12-13): Set-/Set+ chatter at the 18 s recovery-hold edge (11 fast reversals)."""
+
+    OLD = dict(recovery_hold_lead_ttc_s=18.0, recovery_dwell_s=0.0, recovery_cap_to_closing_lead=False)
+
+    @staticmethod
+    def _tr(**kw) -> "d.BoundedButtonTransport":
+        cfg = dict(enable_alpha_hint=False, enable_lead_prebrake=True)
+        cfg.update(kw)
+        return d.BoundedButtonTransport(d.DaemonConfig(**cfg))
+
+    @staticmethod
+    def _drive(tr, t: float, clus: int, secs: float, v_mph: float, lead=None, extra=None):
+        """Closed loop with 0.25 s cluster ACKs. lead(t) -> (d_m, closing_ms) or None. Returns (t, clus, tx)."""
+        acks, tx = [], []
+        for _ in range(int(secs / 0.05)):
+            t = round(t + 0.05, 2)
+            for a in [a for a in acks if a[0] <= t]:
+                clus += a[1]
+                acks.remove(a)
+            ld = lead(t) if lead else None
+            kw = {}
+            if ld:
+                kw = dict(lead_status=True, lead_d_rel_m=ld[0], lead_v_ms=v_mph * d.MPH_TO_MS - ld[1])
+            if extra:
+                kw.update(extra(t))
+            cmd = tr.step(make_snap(now=t, v_mph=v_mph, cluster_mph=clus, **kw))
+            if cmd.button in ("set_dec", "set_inc"):
+                acks.append((t + 0.25, -1 if cmd.button == "set_dec" else 1))
+                tx.append((t, cmd.button))
+        return t, clus, tx
+
+    @staticmethod
+    def _fast_reversals(tx, window_s: float = 1.0) -> int:
+        return sum(1 for (t0, b0), (t1, b1) in zip(tx, tx[1:]) if b0 != b1 and (t1 - t0) < window_s)
+
+    def _jitter(self, tr):
+        """4709 shape: 55 mph, lead 50 m; closing 3.0 m/s (TTC 16.7, prebrake fires) and 2.4 m/s (TTC 20.8,
+        no prebrake) alternating each second, as the logged TTC did."""
+        t, clus, _ = self._drive(tr, 0.0, 57, 0.5, 55.0)
+        return self._drive(tr, t, clus, 12.0, 55.0, lead=lambda t: (50.0, 3.0 if int(t) % 2 == 0 else 2.4))
+
+    def test_ttc_jitter_across_18_s_no_longer_chatters(self) -> None:
+        _, _, tx = self._jitter(self._tr())
+        self.assertIn("set_dec", [b for _, b in tx])
+        self.assertEqual(self._fast_reversals(tx), 0, tx)
+        self.assertNotIn("set_inc", [b for _, b in tx])
+
+    def test_pre_fix_rules_chatter_on_the_same_drive(self) -> None:
+        """Proves the test bites: the run-10 rules alternate Set-/Set+ on this input."""
+        _, _, tx = self._jitter(self._tr(**self.OLD))
+        self.assertGreater(self._fast_reversals(tx), 0, tx)
+
+    def test_band_between_18_and_25_s_holds_recovery(self) -> None:
+        tr = self._tr()
+        t, clus = TestB4SavedRestore._reduce(tr, 38, 27)
+        lead = lambda _t: (40.0, 2.0)  # TTC 20 s, no prebrake demand
+        _, _, tx = self._drive(tr, t, clus, 6.0, 30.0, lead=lead)
+        self.assertNotIn("set_inc", [b for _, b in tx])
+        tr = self._tr(recovery_hold_lead_ttc_s=18.0)
+        t, clus = TestB4SavedRestore._reduce(tr, 38, 27)
+        _, _, tx = self._drive(tr, t, clus, 6.0, 30.0, lead=lead)
+        self.assertIn("set_inc", [b for _, b in tx])
+
+    def _first_inc_after_last_dec(self, tr, phase_a, phase_b, v_mph=55.0, a_s=0.6) -> float:
+        """A brief demand (a_s: two clicks, too short for the B1 hold latch, as in the log), then phase_b
+        for 8 s. Returns seconds from the last Set- to the first Set+."""
+        t, clus, _ = self._drive(tr, 0.0, 57, 0.5, v_mph)
+        t, clus, tx_a = self._drive(tr, t, clus, a_s, v_mph, **phase_a)
+        _, _, tx_b = self._drive(tr, t, clus, 8.0, v_mph, **phase_b)
+        tx = tx_a + tx_b
+        last_dec = max(t for t, b in tx if b == "set_dec")
+        return min(t for t, b in tx if b == "set_inc" and t > last_dec) - last_dec
+
+    def test_dwell_after_a_lead_stops_closing(self) -> None:
+        """4321 shape: prebrake Set-, then the lead stops closing (TTC reads 0, no hold); Set+ waits 3 s."""
+        a = dict(lead=lambda _t: (50.0, 3.0))
+        b = dict(lead=lambda _t: (50.0, -1.0))
+        self.assertGreaterEqual(self._first_inc_after_last_dec(self._tr(), a, b), 3.0)
+        self.assertLess(self._first_inc_after_last_dec(self._tr(recovery_dwell_s=0.0), a, b), 3.0)
+
+    def test_dwell_after_a_curve_demand_eases(self) -> None:
+        """18667 shape: a vision-curve demand clicks down and lifts right after its last click."""
+        a = dict(extra=lambda _t: dict(scc_vision_enabled=True, scc_vision_active=True,
+                                       scc_vision_v_target_ms=45 * d.MPH_TO_MS))
+        b = dict()
+        self.assertGreaterEqual(self._first_inc_after_last_dec(self._tr(), a, b), 3.0)
+        self.assertLess(self._first_inc_after_last_dec(self._tr(recovery_dwell_s=0.0), a, b), 3.0)
+
+    def test_recovery_capped_at_closing_lead_speed(self) -> None:
+        """55 mph behind a lead 1 m/s slower (52.8 mph, 60 m: TTC 60 s, no hold): recover to lead + 3 = 56,
+        not saved 57 (the old cap allowed own speed + 3 = 58)."""
+        lead = lambda _t: (60.0, 1.0)
+        tr = self._tr()
+        t, clus = TestB4SavedRestore._reduce(tr, 57, 50)
+        _, clus, _ = self._drive(tr, t, clus, 15.0, 55.0, lead=lead)
+        self.assertEqual(clus, 56)
+        tr = self._tr(recovery_cap_to_closing_lead=False)
+        t, clus = TestB4SavedRestore._reduce(tr, 57, 50)
+        _, clus, _ = self._drive(tr, t, clus, 15.0, 55.0, lead=lead)
+        self.assertEqual(clus, 57)
+
+    def test_set_minus_is_never_delayed(self) -> None:
+        """Only Set+ waits: a fresh prebrake demand right after a recovery clicks down exactly when the
+        run-10 rules would."""
+        def first_dec(tr) -> float:
+            t, clus, _ = self._drive(tr, 0.0, 50, 0.5, 30.0)
+            t, clus, tx = self._drive(tr, t, clus, 3.0, 30.0, extra=lambda _t: dict(
+                scc_vision_enabled=True, scc_vision_active=True, scc_vision_v_target_ms=40 * d.MPH_TO_MS))
+            t, clus, tx = self._drive(tr, t, clus, 12.0, 30.0)  # demand gone; recovery completes
+            self.assertEqual(clus, 50)
+            _, _, tx = self._drive(tr, t, clus, 2.0, 30.0, lead=lambda _t: (20.0, 4.0))
+            return tx[0][0] - t, tx[0][1]
+        new, old = first_dec(self._tr()), first_dec(self._tr(**self.OLD))
+        self.assertEqual(new[1], "set_dec")
+        self.assertEqual(new, old)
+
 if __name__ == "__main__":
     unittest.main()

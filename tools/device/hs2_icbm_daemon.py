@@ -319,8 +319,20 @@ class DaemonConfig:
     recovery_max_lat_accel_ms2: float = 0.75
     # Run 10 (t = 941.2): a one-tick drop in the leadPrebrake demand let a Set+ toward saved go out while the
     # car ahead was 14 s away and closing; Set- resumed 0.2 s later. No Set+ while closing on a lead inside
-    # this time-to-contact (same 18 s as the prebrake gate). 0 disables.
-    recovery_hold_lead_ttc_s: float = 18.0
+    # this time-to-contact. 0 disables.
+    # Runs 11-12 (C1, hysteresis): at 18 s, the same number as the prebrake gate, a TTC jittering +-2 s
+    # crossed it both ways and Set-/Set+ alternated every 0.3-0.8 s (11 fast reversals). Prebrake still
+    # fires at <= 18 s; recovery now waits until the lead is past 25 s (legit prebrakes max 15.7 s, false
+    # highway ones start 23.6 s, section 14.33).
+    recovery_hold_lead_ttc_s: float = 25.0
+    # C2 (dwell): no Set+ until this long after the daemon's last Set- AND after the last closing-lead
+    # reading inside recovery_hold_lead_ttc_s. Covers a lead that stops closing for a moment (TTC reads 0)
+    # and a curve demand that lifts right after its last click. Only Set+ waits; Set- is never delayed. 0 disables.
+    recovery_dwell_s: float = 3.0
+    # C3 (lead-speed cap): while a slower lead within lead_follow_cap_max_d_m is closing, recovery may climb
+    # to the lead's speed + lead_follow_cap_margin_mph only. The old cap took the higher of that and
+    # (own speed + margin), so at 55 mph behind a 48 mph car it still allowed 57.
+    recovery_cap_to_closing_lead: bool = True
     hold_release_delay_s: float = 1.8
     curve_hold_release_delay_s: float = 3.0
     # B1: a downward ratchet must be demanded for this long before it is retained. The click itself
@@ -642,6 +654,10 @@ class BoundedButtonTransport:
         self._standstill_since: float | None = None
         self._standstill_lead_d_m: float | None = None
         self._last_resume_t: float = -1e9
+        # C2: time of the daemon's last Set- and of the last closing-lead reading inside the hold band.
+        # Time-based, so not cleared by reset(): a re-engage seconds after a slowdown still waits.
+        self._last_auto_dec_t: float = -1e9
+        self._last_hold_band_t: float = -1e9
         # B0 instrumentation: per-tick decision snapshot for the emitter. None means "no decision was
         # computed this tick" (an early return above compute()), which the JSONL records as null rather
         # than a stale value from the previous tick.
@@ -939,6 +955,8 @@ class BoundedButtonTransport:
         # 7. Arbitrate target speed with downward curve ratchet (holds one solid speed through the bend)
         decision = self.arbitrator.compute(snap, self.v_cruise_saved_mph)
         self.last_decision = decision
+        if 0.0 < decision.ttc_s <= self.cfg.recovery_hold_lead_ttc_s:
+            self._last_hold_band_t = snap.now
         if decision.reduction_active:
             self.last_reduction_t = snap.now
             below = self.hold_target_mph is None or decision.target_mph < self.hold_target_mph
@@ -1068,7 +1086,11 @@ class BoundedButtonTransport:
             traffic_cap_mph = max(self.cfg.floor_mph, int(math.floor(v_ego_mph)) + self.cfg.lead_follow_cap_margin_mph)
             if snap.lead_status and snap.lead_d_rel_m < self.cfg.lead_follow_cap_max_d_m:
                 lead_cap_mph = max(self.cfg.floor_mph, int(math.ceil(max(0.0, snap.lead_v_ms) * MS_TO_MPH)) + self.cfg.lead_follow_cap_margin_mph)
-                traffic_cap_mph = max(traffic_cap_mph, lead_cap_mph)
+                closing = (snap.v_ego_ms - max(0.0, snap.lead_v_ms)) > 0.5
+                if self.cfg.recovery_cap_to_closing_lead and closing:
+                    traffic_cap_mph = lead_cap_mph  # C3: a closing lead sets the cap, not our own speed
+                else:
+                    traffic_cap_mph = max(traffic_cap_mph, lead_cap_mph)
             if v_ego_mph < self.cfg.floor_mph and snap.lead_status and snap.lead_v_ms < 2.0:
                 traffic_cap_mph = self.cfg.floor_mph
             capped = min(effective_target, max(snap.cluster_mph, traffic_cap_mph))
@@ -1110,6 +1132,7 @@ class BoundedButtonTransport:
                 )
             self.pending_dec += 1
             self.last_tx_t = snap.now
+            self._last_auto_dec_t = snap.now
             if self.oldest_pending_t is None:
                 self.oldest_pending_t = snap.now
             return ActionCommand(
@@ -1133,6 +1156,14 @@ class BoundedButtonTransport:
             if 0.0 < decision.ttc_s <= self.cfg.recovery_hold_lead_ttc_s:
                 return ActionCommand(
                     button=None, reason="recovery_held_closing_lead", target_mph=effective_target,
+                    saved_mph=self.v_cruise_saved_mph, source=decision.source,
+                    pending_dec=self.pending_dec, pending_inc=self.pending_inc,
+                )
+            if self.cfg.recovery_dwell_s > 0.0 and (
+                snap.now - max(self._last_auto_dec_t, self._last_hold_band_t)
+            ) < self.cfg.recovery_dwell_s:
+                return ActionCommand(
+                    button=None, reason="recovery_dwell", target_mph=effective_target,
                     saved_mph=self.v_cruise_saved_mph, source=decision.source,
                     pending_dec=self.pending_dec, pending_inc=self.pending_inc,
                 )
