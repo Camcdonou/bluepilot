@@ -652,5 +652,155 @@ class TestDynamicGapController(unittest.TestCase):
         self.assertEqual(sent, 6)
 
 
+class TestB0Instrumentation(unittest.TestCase):
+    """Batch B0: observation only. These tests must pass without changing any TX decision."""
+
+    def test_last_decision_none_before_compute(self) -> None:
+        cfg = d.DaemonConfig(enable_alpha_hint=False)
+        tr = d.BoundedButtonTransport(cfg)
+        # Disengaged: returns before compute() -> the emitter must see null, not a stale tick.
+        cmd = tr.step(make_snap(now=1.0, cluster_mph=0, cruise_enabled=False))
+        self.assertIsNone(cmd.button)
+        self.assertIsNone(tr.last_decision)
+        # Physical button: also returns before compute().
+        tr.step(make_snap(now=2.0, cluster_mph=45))
+        cmd = tr.step(make_snap(now=2.1, cluster_mph=45, physical_rx_buttons=("set_inc",)))
+        self.assertEqual(cmd.reason, "physical_rx_yield:set_inc")
+        self.assertIsNone(tr.last_decision)
+
+    def test_last_decision_populated_after_compute(self) -> None:
+        cfg = d.DaemonConfig(enable_alpha_hint=False)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(make_snap(now=1.0, cluster_mph=45))
+        cmd = tr.step(make_snap(
+            now=1.2, cluster_mph=45,
+            scc_map_enabled=True, scc_map_active=True, scc_map_v_target_ms=35.0 * d.MPH_TO_MS,
+        ))
+        self.assertIsNotNone(tr.last_decision)
+        self.assertEqual(tr.last_decision.target_mph, cmd.target_mph)
+        self.assertEqual(tr.last_decision.source, cmd.source)
+
+    def test_candidate_units_mps(self) -> None:
+        """The t = 3076.6 shape: 73.9 mph behind a 64.8 mph lead at 99 m -> 4.07 m/s, 24.4 s."""
+        cfg = d.DaemonConfig(enable_lead_prebrake=True, enable_alpha_hint=False)
+        arb = d.TargetArbitrator(cfg)
+
+        def snap(now: float) -> d.VehicleSnapshot:
+            return make_snap(now=now, v_mph=73.9, cluster_mph=75, lead_status=True,
+                             lead_d_rel_m=99.0, lead_v_ms=64.8 * d.MPH_TO_MS)
+
+        first = arb.compute(snap(1.0), saved_mph=75)
+        self.assertIsNotNone(first.candidate)          # recorded before the persistence filter
+        self.assertEqual(first.source, "cruise")       # 0.20 s persistence not yet satisfied
+        dec = arb.compute(snap(1.25), saved_mph=75)
+        self.assertIsNotNone(dec.candidate)
+        self.assertAlmostEqual(dec.candidate["v_rel_ms"], 4.07, delta=0.05)  # m/s, not mph
+        self.assertAlmostEqual(dec.candidate["ttc_s"], 24.4, delta=0.5)
+        self.assertEqual(dec.candidate["suppressed"], "ttc_gate")  # B1 enforces what B0 only labelled
+        self.assertNotEqual(dec.source, "leadPrebrake")            # the far lead must not pre-brake
+
+    def test_saved_src_covers_all_assignment_sites(self) -> None:
+        cfg = d.DaemonConfig(enable_alpha_hint=False)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(make_snap(now=1.0, cluster_mph=45))
+        self.assertEqual(tr._saved_src, "cluster")          # fresh engage latch
+        tr.step(make_snap(now=1.1, cluster_mph=44, physical_rx_buttons=("set_dec",)))
+        self.assertEqual(tr._saved_src, "driver")           # physical selection
+        self.assertEqual(tr.v_cruise_saved_mph, 44)
+        tr.step(make_snap(now=1.2, cluster_mph=39))          # unsolicited cluster drop
+        self.assertEqual(tr._saved_src, "driver")
+        self.assertEqual(tr.v_cruise_saved_mph, 39)
+        tr.step(make_snap(now=1.3, cluster_mph=39, cruise_enabled=False))
+        self.assertEqual(tr._saved_src, "none")             # reset() blanks the source
+        self.assertIsNone(tr.v_cruise_saved_mph)
+
+
+class TestB1Behaviour(unittest.TestCase):
+    """Batch B1: TTC gate, ratchet persistence, gap floor. Each test encodes a measured failure."""
+
+    @staticmethod
+    def _arb() -> d.TargetArbitrator:
+        return d.TargetArbitrator(d.DaemonConfig(enable_lead_prebrake=True, enable_alpha_hint=False))
+
+    @staticmethod
+    def _lead_snap(now: float, v_mph: float, d_m: float, lead_mph: float) -> d.VehicleSnapshot:
+        return make_snap(now=now, v_mph=v_mph, cluster_mph=int(v_mph) + 1, lead_status=True,
+                         lead_d_rel_m=d_m, lead_v_ms=lead_mph * d.MPH_TO_MS)
+
+    def _after_persist(self, arb: d.TargetArbitrator, **kw) -> d.TargetDecision:
+        arb.compute(self._lead_snap(1.0, **kw), saved_mph=75)
+        return arb.compute(self._lead_snap(1.3, **kw), saved_mph=75)
+
+    def test_ttc_gate_rejects_far_lead(self) -> None:
+        """E1: 74 mph behind 65 mph at 99 m -> TTC 24 s, must not pre-brake."""
+        dec = self._after_persist(self._arb(), v_mph=73.9, d_m=99.0, lead_mph=64.8)
+        self.assertNotEqual(dec.source, "leadPrebrake")
+        self.assertIsNotNone(dec.candidate)
+        self.assertEqual(dec.candidate["suppressed"], "ttc_gate")
+
+    def test_ttc_gate_accepts_real_stop(self) -> None:
+        dec = self._after_persist(self._arb(), v_mph=30.0, d_m=50.0, lead_mph=0.0)
+        self.assertEqual(dec.source, "leadPrebrake")
+        self.assertIsNone(dec.candidate["suppressed"])
+
+    def test_ttc_gate_accepts_1264_shape(self) -> None:
+        """Legit maximum in the log: 44.1 mph, d 69 m, lead 34.3 mph -> TTC 15.7 s."""
+        dec = self._after_persist(self._arb(), v_mph=44.1, d_m=69.0, lead_mph=34.3)
+        self.assertEqual(dec.source, "leadPrebrake")
+
+    def test_single_tick_does_not_ratchet(self) -> None:
+        """E2: one 0.2 s tick at a lower target must not become the retained speed."""
+        cfg = d.DaemonConfig(enable_alpha_hint=False, max_burst=99, set_minus_interval_s=0.05)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(make_snap(now=0.1, cluster_mph=45))
+        for i in range(10):  # sustain 35 for 1.0 s -> latches
+            tr.step(make_snap(now=0.2 + i * 0.1, cluster_mph=45, scc_map_enabled=True,
+                              scc_map_active=True, scc_map_v_target_ms=35.0 * d.MPH_TO_MS))
+        self.assertEqual(tr.hold_target_mph, 35)
+        tr.step(make_snap(now=1.3, cluster_mph=45, scc_map_enabled=True,
+                          scc_map_active=True, scc_map_v_target_ms=33.0 * d.MPH_TO_MS))
+        self.assertEqual(tr.hold_target_mph, 35)  # the dip is not retained
+
+    def test_rising_target_discards_deeper_dip(self) -> None:
+        # Targets stay above the 30% curve cap for saved=45 (31 mph), so the cap cannot mask the test.
+        cfg = d.DaemonConfig(enable_alpha_hint=False, max_burst=99, set_minus_interval_s=0.05)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(make_snap(now=0.1, cluster_mph=45))
+        for i in range(10):
+            tr.step(make_snap(now=0.2 + i * 0.1, cluster_mph=45, scc_map_enabled=True,
+                              scc_map_active=True, scc_map_v_target_ms=40.0 * d.MPH_TO_MS))
+        self.assertEqual(tr.hold_target_mph, 40)
+        tr.step(make_snap(now=1.3, cluster_mph=45, scc_map_enabled=True,
+                          scc_map_active=True, scc_map_v_target_ms=34.0 * d.MPH_TO_MS))
+        for i in range(8):  # demand rises to 36 (still below the 40 hold) and persists
+            tr.step(make_snap(now=1.4 + i * 0.1, cluster_mph=45, scc_map_enabled=True,
+                              scc_map_active=True, scc_map_v_target_ms=36.0 * d.MPH_TO_MS))
+        self.assertEqual(tr.hold_target_mph, 36)  # 36 latched; the 34 dip was discarded
+
+    def test_physical_set_plus_inside_window_sets_override(self) -> None:
+        """The regression that would have shipped broken in Revision 1 of the plan."""
+        cfg = d.DaemonConfig(enable_alpha_hint=False, max_burst=99, set_minus_interval_s=0.05)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.step(make_snap(now=0.1, cluster_mph=45))
+        for i in range(4):  # reduction active, hold not yet latched (0.5 s window)
+            tr.step(make_snap(now=0.2 + i * 0.1, cluster_mph=45, scc_map_enabled=True,
+                              scc_map_active=True, scc_map_v_target_ms=35.0 * d.MPH_TO_MS))
+        self.assertIsNone(tr.hold_target_mph)
+        tr.step(make_snap(now=0.7, cluster_mph=45, physical_rx_buttons=("set_inc",)))
+        self.assertTrue(tr.override_slowdown_event)  # driver wins even before the latch
+
+    def test_gap_no_press_below_floor(self) -> None:
+        """E3: rain boost wanted a bar change at 10 mph; it must be refused."""
+        gc = d.DynamicGapController(d.DaemonConfig(enable_dynamic_gap=True))
+        cmd = gc.step(make_snap(now=1.0, v_mph=10.0, cluster_mph=10, gap_bars=3, wiper_stat=4))
+        self.assertIsNone(cmd)
+
+    def test_gap_press_above_floor(self) -> None:
+        gc = d.DynamicGapController(d.DaemonConfig(enable_dynamic_gap=True))
+        cmd = gc.step(make_snap(now=1.0, v_mph=20.0, cluster_mph=20, gap_bars=3, wiper_stat=4))
+        self.assertIsNotNone(cmd)
+        self.assertEqual(cmd.button, "gap_toggle")
+
+
 if __name__ == "__main__":
     unittest.main()

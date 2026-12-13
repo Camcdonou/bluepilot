@@ -319,6 +319,10 @@ class DaemonConfig:
     recovery_max_lat_accel_ms2: float = 0.75
     hold_release_delay_s: float = 1.8
     curve_hold_release_delay_s: float = 3.0
+    # B1: a downward ratchet must be demanded for this long before it is retained. The click itself
+    # is never delayed; only the retained recovery target lags.
+    hold_latch_persist_s: float = 0.5
+    hold_latch_gap_tol_s: float = 0.4
     # Feature toggles
     enable_mtsc: bool = True
     enable_vtsc: bool = True
@@ -336,6 +340,7 @@ class DaemonConfig:
     alpha_hint_max_steps: int = 2
     # Lead pre-brake & traffic-speed recovery cap tuning
     lead_prebrake_max_d_m: float = 145.0
+    lead_prebrake_max_ttc_s: float = 18.0  # B0: label only; B1 enforces it
     lead_prebrake_min_v_rel_ms: float = 3.0
     lead_prebrake_a_req_thresh: float = 0.95
     lead_prebrake_comfort_decel: float = 0.95
@@ -354,6 +359,7 @@ class DaemonConfig:
     gap_city_max_mph: float = 35.0
     gap_hwy_min_mph: float = 55.0
     gap_hysteresis_mph: float = 5.0
+    gap_min_change_mph: float = 15.0  # B1: no gap presses while crawling to a stop
     gap_band_persist_s: float = 8.0
     gap_change_cooldown_s: float = 10.0
     gap_press_interval_s: float = 0.45
@@ -373,6 +379,11 @@ class TargetDecision:
     source: str
     reduction_active: bool
     reason: str = ""
+    # B0 instrumentation: per-tick lead evaluation. Read-only; the emitter must never
+    # re-derive these (that would duplicate the predicate and could drift from it).
+    v_rel_ms: float = 0.0
+    ttc_s: float = 0.0
+    candidate: dict[str, Any] | None = None
 
 
 class TargetArbitrator:
@@ -481,19 +492,48 @@ class TargetArbitrator:
                 self._alpha_start_t = None
 
         # 5. Phase 3: Smooth lead pre-braking (only for real slowdowns/stops; hands-off in steady car-following)
+        lead_probe: dict[str, Any] | None = None
+        lead_ttc_s: float = 0.0
+        lead_v_rel_ms: float = 0.0
         if self.cfg.enable_lead_prebrake and snap.lead_status and 0.5 < snap.lead_d_rel_m < self.cfg.lead_prebrake_max_d_m:
             v_lead_clamped = max(0.0, snap.lead_v_ms)
             v_lead_mph = v_lead_clamped * MS_TO_MPH
             v_rel_closing = snap.v_ego_ms - v_lead_clamped
             stop_dist = max(snap.lead_d_rel_m - 8.0, 4.0)
             a_req = (snap.v_ego_ms * snap.v_ego_ms - v_lead_clamped * v_lead_clamped) / (2.0 * stop_dist) if v_rel_closing > 0 else 0.0
-            closing_fast = v_rel_closing >= self.cfg.lead_prebrake_min_v_rel_ms and a_req >= self.cfg.lead_prebrake_a_req_thresh
-            close_slowing_lead = (
+            closing_fast_raw = v_rel_closing >= self.cfg.lead_prebrake_min_v_rel_ms and a_req >= self.cfg.lead_prebrake_a_req_thresh
+            close_slowing_raw = (
                 snap.lead_d_rel_m < 45.0
                 and v_rel_closing >= 2.5
                 and a_req >= self.cfg.lead_prebrake_a_req_thresh
                 and (saved_mph - v_lead_mph) >= 6.0
             )
+            # B1: a far lead is not an approaching stop. Time-to-contact separates the two populations
+            # measured on the truck: legit pre-brake events max 15.7 s, false highway ones start 23.6 s.
+            ttc_s = snap.lead_d_rel_m / v_rel_closing if v_rel_closing > 0.5 else 1e9
+            lead_v_rel_ms = max(0.0, v_rel_closing)
+            lead_ttc_s = ttc_s if ttc_s < 1e8 else 0.0
+            ttc_ok = bool(lead_ttc_s) and lead_ttc_s <= self.cfg.lead_prebrake_max_ttc_s
+            closing_fast = closing_fast_raw and ttc_ok
+            close_slowing_lead = close_slowing_raw and ttc_ok
+            # Candidate record = every non-TTC term held; `suppressed` names the gate that blocked it.
+            v_safe_probe_mph = math.sqrt(max(0.0, v_lead_clamped * v_lead_clamped + 2.0 * self.cfg.lead_prebrake_comfort_decel * max(0.0, stop_dist - 10.0))) * MS_TO_MPH
+            if close_slowing_raw:
+                v_safe_probe_mph = min(v_safe_probe_mph, v_lead_mph)
+            if (
+                (closing_fast_raw or close_slowing_raw)
+                and snap.v_ego_ms > self.cfg.floor_mph * MPH_TO_MS
+                and v_safe_probe_mph <= v_ego_mph + 1.0
+            ):
+                lead_probe = {
+                    "d_m": round(snap.lead_d_rel_m, 1),
+                    "a_req": round(a_req, 2),
+                    "v_ego_mph": round(v_ego_mph, 1),
+                    "v_lead_mph": round(v_lead_mph, 1),
+                    "v_rel_ms": round(lead_v_rel_ms, 2),
+                    "ttc_s": round(lead_ttc_s, 1) if lead_ttc_s else None,
+                    "suppressed": None if ttc_ok else "ttc_gate",
+                }
             if snap.v_ego_ms > self.cfg.floor_mph * MPH_TO_MS and (closing_fast or close_slowing_lead):
                 if self._lead_prebrake_start_t is None:
                     self._lead_prebrake_start_t = snap.now
@@ -543,6 +583,9 @@ class TargetArbitrator:
             source=best_src,
             reduction_active=(best_src != "cruise" and best_mph < saved_mph),
             reason=best_reason,
+            v_rel_ms=lead_v_rel_ms,
+            ttc_s=lead_ttc_s,
+            candidate=lead_probe,
         )
 
 
@@ -574,6 +617,9 @@ class BoundedButtonTransport:
         self.override_slowdown_event: bool = False
         self.hold_target_mph: int | None = None
         self.hold_source: str = ""
+        self._lower_candidate_target: int | None = None
+        self._lower_candidate_since: float = 0.0
+        self._lower_candidate_last_t: float = -1e9
         self.last_reduction_t: float = -1e9
         self.ack_stalled: bool = False
         self.consecutive_ack_timeouts: int = 0
@@ -581,6 +627,11 @@ class BoundedButtonTransport:
         self._standstill_since: float | None = None
         self._standstill_lead_d_m: float | None = None
         self._last_resume_t: float = -1e9
+        # B0 instrumentation: per-tick decision snapshot for the emitter. None means "no decision was
+        # computed this tick" (an early return above compute()), which the JSONL records as null rather
+        # than a stale value from the previous tick.
+        self.last_decision: TargetDecision | None = None
+        self._saved_src: str = "none"
 
     def _clear_credits(self) -> None:
         self.pending_dec = 0
@@ -591,11 +642,15 @@ class BoundedButtonTransport:
 
     def reset(self) -> None:
         self.v_cruise_saved_mph = None
+        self._saved_src = "none"
         self.last_cluster_mph = None
         self._clear_credits()
         self.override_slowdown_event = False
         self.hold_target_mph = None
         self.hold_source = ""
+        self._lower_candidate_target = None
+        self._lower_candidate_since = 0.0
+        self._lower_candidate_last_t = -1e9
         self._sync_saved_mode = None
         self._standstill_since = None
         self._standstill_lead_d_m = None
@@ -624,11 +679,13 @@ class BoundedButtonTransport:
                 if unexplained > 0:
                     # Driver pressed Set- or car dropped cluster speed beyond our credit
                     self.v_cruise_saved_mph = cluster_mph
+                    self._saved_src = "driver"
                     self._clear_credits()
                     self.driver_yield_until = max(self.driver_yield_until, now + self.cfg.driver_yield_s)
             else:
                 # Unsolicited drop -> treat as driver lowering desired speed
                 self.v_cruise_saved_mph = cluster_mph
+                self._saved_src = "driver"
                 self._clear_credits()
                 self.driver_yield_until = max(self.driver_yield_until, now + self.cfg.driver_yield_s)
         elif delta > 0:
@@ -643,31 +700,42 @@ class BoundedButtonTransport:
                     self.ack_stalled = False
                 if unexplained > 0:
                     self.v_cruise_saved_mph = max(self.v_cruise_saved_mph or cluster_mph, cluster_mph)
+                    self._saved_src = "driver"
                     self._clear_credits()
                     self.driver_yield_until = max(self.driver_yield_until, now + self.cfg.driver_yield_s)
             else:
                 # Unsolicited increase -> driver raised speed
                 self.v_cruise_saved_mph = max(self.v_cruise_saved_mph or cluster_mph, cluster_mph)
+                self._saved_src = "driver"
                 if self.hold_target_mph is not None and cluster_mph > self.hold_target_mph:
                     self.override_slowdown_event = True
                 self._clear_credits()
                 self.driver_yield_until = max(self.driver_yield_until, now + self.cfg.driver_yield_s)
 
     def step(self, snap: VehicleSnapshot) -> ActionCommand:
+        self.last_decision = None
         # 0. Hardware-clean physical steering-wheel button override on /dev/ttyACM0 RX
         if snap.physical_rx_buttons:
             self._clear_credits()
             self.driver_yield_until = max(self.driver_yield_until, snap.now + self.cfg.driver_yield_s)
             if "set_inc" in snap.physical_rx_buttons:
-                if self.hold_target_mph is not None:
+                # A driver Set+ must be honoured even before the ratchet has latched (B1 debounces the
+                # latch by 0.5 s, so "hold exists" is the wrong test): treat an active *or recent*
+                # reduction as the slowdown the driver is overriding.
+                reduction_pending = self.hold_target_mph is not None or (
+                    snap.now - self.last_reduction_t
+                ) <= (self.cfg.hold_latch_persist_s + self.cfg.hold_latch_gap_tol_s)
+                if reduction_pending:
                     self.override_slowdown_event = True
                 self._sync_saved_mode = "inc"
                 if snap.cluster_mph >= self.cfg.floor_mph:
                     self.v_cruise_saved_mph = max(self.v_cruise_saved_mph or snap.cluster_mph, snap.cluster_mph)
+                    self._saved_src = "driver"
             elif "set_dec" in snap.physical_rx_buttons:
                 self._sync_saved_mode = "dec"
                 if snap.cluster_mph >= self.cfg.floor_mph:
                     self.v_cruise_saved_mph = snap.cluster_mph
+                    self._saved_src = "driver"
             elif "cancel" in snap.physical_rx_buttons or "btn_on_off" in snap.physical_rx_buttons:
                 self.reset()
             return ActionCommand(
@@ -700,6 +768,7 @@ class BoundedButtonTransport:
         # 3. Latch initial saved speed on fresh engage
         if self.v_cruise_saved_mph is None:
             self.v_cruise_saved_mph = snap.cluster_mph
+            self._saved_src = "cluster"
             self.last_cluster_mph = snap.cluster_mph
 
         # 4. Reconcile cluster ACKs BEFORE computing new TX
@@ -709,8 +778,10 @@ class BoundedButtonTransport:
         if self._sync_saved_mode is not None:
             if self._sync_saved_mode == "inc":
                 self.v_cruise_saved_mph = max(self.v_cruise_saved_mph, snap.cluster_mph)
+                self._saved_src = "driver"
             elif self._sync_saved_mode == "dec":
                 self.v_cruise_saved_mph = snap.cluster_mph
+                self._saved_src = "driver"
             if snap.now >= self.driver_yield_until:
                 self._sync_saved_mode = None
 
@@ -764,17 +835,40 @@ class BoundedButtonTransport:
 
         # 7. Arbitrate target speed with downward curve ratchet (holds one solid speed through the bend)
         decision = self.arbitrator.compute(snap, self.v_cruise_saved_mph)
+        self.last_decision = decision
         if decision.reduction_active:
             self.last_reduction_t = snap.now
-            if self.hold_target_mph is None or decision.target_mph <= self.hold_target_mph:
-                self.hold_target_mph = decision.target_mph
-                self.hold_source = decision.source
-            elif decision.target_mph >= self.hold_target_mph + 6 and (snap.now - self.last_tx_t) >= 2.0:
+            below = self.hold_target_mph is None or decision.target_mph < self.hold_target_mph
+            if below:
+                if self._lower_candidate_target is None:
+                    self._lower_candidate_target = decision.target_mph
+                    self._lower_candidate_since = snap.now
+                elif decision.target_mph < self._lower_candidate_target:
+                    # A falling ramp keeps its window, so a continuous 45 -> 15 step-down still
+                    # ratchets instead of waiting for the ramp to pause.
+                    self._lower_candidate_target = decision.target_mph
+                elif decision.target_mph > self._lower_candidate_target:
+                    # A rise discards the deeper value: a one-tick dip must not survive into the latch.
+                    self._lower_candidate_target = decision.target_mph
+                    self._lower_candidate_since = snap.now
+                self._lower_candidate_last_t = snap.now
+                if (snap.now - self._lower_candidate_since) >= self.cfg.hold_latch_persist_s:
+                    self.hold_target_mph = self._lower_candidate_target
+                    self.hold_source = decision.source
+                    # Re-open the window at the value just latched, so a further step must earn its
+                    # own 0.5 s. Without this, once the window matured any one-tick dip latched at once;
+                    # with it, a ramp ratchets in <= 0.5 s steps and a dip still needs to persist.
+                    self._lower_candidate_target = self.hold_target_mph
+                    self._lower_candidate_since = snap.now
+            elif self.hold_target_mph is not None and decision.target_mph >= self.hold_target_mph + 6 and (snap.now - self.last_tx_t) >= 2.0:
                 # Only relax mid-event if demand genuinely rises >= 6 mph and settled for >= 2 s
                 self.hold_target_mph = decision.target_mph
         else:
             # Clear driver slowdown override once the underlying slowdown event finishes
             self.override_slowdown_event = False
+            if (snap.now - self._lower_candidate_last_t) > self.cfg.hold_latch_gap_tol_s:
+                self._lower_candidate_target = None
+                self._lower_candidate_since = 0.0
             release_delay = (
                 self.cfg.curve_hold_release_delay_s
                 if self.hold_source in ("sccMap", "sccVision")
@@ -1089,6 +1183,13 @@ class DynamicGapController:
         v_mph = snap.v_ego_ms * MS_TO_MPH
         band = self._update_speed_band(v_mph, snap.now)
         rain_active = snap.now < self._rain_until
+        # B1: no follow-gap changes while rolling to a stop. Band and rain tracking above keep
+        # running, so re-accelerating resumes with a correct band and no stale transition.
+        if v_mph < self.cfg.gap_min_change_mph:
+            self._active_target_bar = None
+            self._presses_in_transition = 0
+            self.desired_bar = None
+            return None
         base_target = min(4, band + (1 if rain_active else 0))
 
         # Check highway same-speed close cut-in trigger
@@ -1297,6 +1398,18 @@ def run_daemon(args: argparse.Namespace) -> int:
             )
 
             cmd = transport.step(snap)
+            dec = transport.last_decision
+            # B0: per-tick candidate observation. Deliberately NOT re-derived here — the payload comes
+            # from the single compute() call inside step(), so the emitter cannot drift from the predicate.
+            if log_fp and dec is not None and dec.candidate is not None:
+                cand = {
+                    "t": round(now - t_start, 3),
+                    "event": "prebrake_candidate",
+                    "saved_mph": transport.v_cruise_saved_mph,
+                }
+                cand.update(dec.candidate)
+                log_fp.write(json.dumps(cand) + "\n")
+                log_fp.flush()
             busy_speed = (
                 cmd.button is not None
                 or transport.pending_dec > 0
@@ -1346,6 +1459,12 @@ def run_daemon(args: argparse.Namespace) -> int:
                         "cluster_mph": snap.cluster_mph, "saved_mph": cmd.saved_mph,
                         "target_mph": cmd.target_mph, "source": cmd.source, "reason": cmd.reason,
                         "pending_dec": transport.pending_dec, "pending_inc": transport.pending_inc,
+                        "decision_target_mph": dec.target_mph if dec else None,
+                        "v_rel_ms": dec.v_rel_ms if dec else None,
+                        "ttc_s": dec.ttc_s if dec else None,
+                        "hold_target_mph": transport.hold_target_mph,
+                        "hold_source": transport.hold_source,
+                        "saved_src": transport._saved_src,
                     }) + "\n")
                     log_fp.flush()
             elif cmd.reason != last_reason and cmd.reason not in ("dec_pacing", "inc_pacing", "on_target"):
@@ -1355,6 +1474,12 @@ def run_daemon(args: argparse.Namespace) -> int:
                         "t": round(now - t_start, 3), "event": "state", "reason": cmd.reason,
                         "v_mph": round(snap.v_ego_ms * MS_TO_MPH, 1), "cluster_mph": snap.cluster_mph,
                         "saved_mph": cmd.saved_mph, "target_mph": cmd.target_mph, "source": cmd.source,
+                        "decision_target_mph": dec.target_mph if dec else None,
+                        "v_rel_ms": dec.v_rel_ms if dec else None,
+                        "ttc_s": dec.ttc_s if dec else None,
+                        "hold_target_mph": transport.hold_target_mph,
+                        "hold_source": transport.hold_source,
+                        "saved_src": transport._saved_src,
                     }) + "\n")
                     log_fp.flush()
 

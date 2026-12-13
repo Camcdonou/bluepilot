@@ -116,6 +116,15 @@ Host unit tests (no device needed):
 python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
 ```
 
+## Status of this copy
+
+- This branch carries the **post-B1** daemon: TTC gate, per-target ratchet persistence, and the 15 mph
+  gap floor. It is **not road-validated** and is under review — the ratchet change in particular has not
+  been driven.
+- The vehicle currently runs the **B0 instrumentation** revision (md5 `670b7851…`): identical control
+  behaviour to the previously validated build, plus per-tick candidate records and extra JSONL fields.
+- Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
+
 ## Validation
 
 Measured on the author's truck over several daytime drives, stock BluePilot `bp-7.1-tron` with only
