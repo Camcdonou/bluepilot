@@ -1175,5 +1175,61 @@ class TestB1AuditFixes(unittest.TestCase):
         self.assertEqual(cmd.button, "gap_toggle")
 
 
+
+class TestRun10Fixes(unittest.TestCase):
+    """Run 10 (2026-12-13, B1-B4 first drive): recovery during a closing lead, and capture-per-frame."""
+
+    @staticmethod
+    def _reduced(**kw) -> tuple["d.BoundedButtonTransport", float, int]:
+        cfg = dict(enable_alpha_hint=False, enable_lead_prebrake=True)
+        cfg.update(kw)
+        tr = d.BoundedButtonTransport(d.DaemonConfig(**cfg))
+        t, clus = TestB4SavedRestore._reduce(tr, 38, 27)
+        return tr, t, clus
+
+    @staticmethod
+    def _follow(tr, t: float, clus: int, v_rel_ms: float, d_m: float = 30.0, secs: float = 4.0) -> list:
+        """Follow a lead closing at v_rel_ms; no prebrake demand (v_rel < 2.5 m/s). Returns the commands."""
+        v = 30.0
+        out = []
+        for _ in range(int(secs / 0.05)):
+            t = round(t + 0.05, 2)
+            out.append(tr.step(make_snap(now=t, v_mph=v, cluster_mph=clus, lead_status=True, lead_d_rel_m=d_m,
+                                         lead_v_ms=v * d.MPH_TO_MS - v_rel_ms)))
+        return out
+
+    def test_no_set_plus_while_closing_on_a_lead_inside_the_ttc_gate(self) -> None:
+        """941.2 shape: saved above cluster, lead 30 m ahead closing 2 m/s (TTC 15 s), no prebrake demand."""
+        tr, t, clus = self._reduced()
+        cmds = self._follow(tr, t, clus, v_rel_ms=2.0)
+        self.assertNotIn("set_inc", [c.button for c in cmds])
+        self.assertIn("recovery_held_closing_lead", [c.reason for c in cmds])
+        self.assertTrue(all(c.source != "leadPrebrake" for c in cmds))
+
+    def test_pre_fix_behaviour_sent_set_plus(self) -> None:
+        """Same drive with the hold disabled: the Set+ that run 10 logged goes out (proves the test bites)."""
+        tr, t, clus = self._reduced(recovery_hold_lead_ttc_s=0.0)
+        self.assertIn("set_inc", [c.button for c in self._follow(tr, t, clus, v_rel_ms=2.0)])
+
+    def test_recovery_resumes_once_the_lead_stops_closing(self) -> None:
+        tr, t, clus = self._reduced()
+        self.assertIn("set_inc", [c.button for c in self._follow(tr, t, clus, v_rel_ms=-1.0)])
+
+    def test_far_lead_outside_the_gate_does_not_hold_recovery(self) -> None:
+        """Lead 100 m ahead closing 2 m/s = TTC 50 s: not a reason to hold."""
+        tr, t, clus = self._reduced()
+        self.assertIn("set_inc", [c.button for c in self._follow(tr, t, clus, v_rel_ms=2.0, d_m=100.0)])
+
+    def test_one_saved_capture_per_brake_press(self) -> None:
+        """Run 10 logged 11 and 26 identical saved_capture rows for single brake presses."""
+        tr = d.BoundedButtonTransport(TestB4SavedRestore._cfg())
+        t, clus = TestB4SavedRestore._reduce(tr, 38, 27)
+        events = []
+        for i in range(10):
+            tr.step(make_snap(now=t + 0.01 * (i + 1), v_mph=30, cluster_mph=clus, brake_pressed=True))
+            events += tr.events
+        self.assertEqual([e["event"] for e in events], ["saved_capture"])
+        self.assertEqual(tr._mem_mph, 38)
+
 if __name__ == "__main__":
     unittest.main()

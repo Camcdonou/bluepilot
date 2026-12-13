@@ -64,8 +64,8 @@ Idle frame is `00e0000002980000`, 10.0 Hz, 100 ms median period.
 2. Curve slowdowns are capped to a 30% drop of the saved speed, so map noise cannot command 15 mph.
 3. A curve entry must exceed a minimum drop, persist, and tolerate a short flicker gap; a downward
    ratchet keeps one speed through the bend.
-4. Recovery is blocked while lateral acceleration is above the gate, at standstill, or while a lead
-   is limiting; it steps back to the saved speed only.
+4. Recovery is blocked while lateral acceleration is above the gate, at standstill, while a lead
+   is limiting, or while closing on a lead inside 18 s time-to-contact; it steps back to the saved speed only.
 5. Every physical button press seen on the bus wins instantly: TX is yielded for 2 s.
 
 ## Transport: why a click is not just a frame
@@ -126,7 +126,11 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
     0.5 s costs one 1 mph `Set−`/`Set+` round trip; the owner accepts that.
   - **B2/B3:** speed-band table (`--gap-band-edges`, `--gap-band-bars`), highway default now 2 bars.
   - **B4 (off by default):** `--enable-saved-restore`, see the feature table.
-- The author's truck runs this branch tip (daemon md5 `c8ec0e2e…`) since 2026-12-13 with B4 **on** (`--enable-saved-restore`), and has not yet been driven on it. Before that it ran the B0 instrumentation revision (md5 `670b7851…`).
+  - **Run-10 fixes:** no `Set+` recovery while closing on a lead inside 18 s time-to-contact; one
+    `saved_capture` record per brake press.
+- One drive on B1–B4 (daemon md5 `c8ec0e2e…`, B4 on, 2026-12-13): 3/3 restores, the `Res` premise held, no
+  pedal after any suppressed far lead; 4 fast reversals in one lead-following stretch, which the run-10 fixes
+  address. The run-10 fixes (md5 `642acd96…`) are not yet on the truck.
 - Do not treat the branch tip as validated. The validated base remains upstream `bp-7.1-tron @ e158897fb`.
 
 ## Validation

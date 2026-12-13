@@ -317,6 +317,10 @@ class DaemonConfig:
     max_ack_timeout_retries: int = 3
     driver_yield_s: float = 2.0
     recovery_max_lat_accel_ms2: float = 0.75
+    # Run 10 (t = 941.2): a one-tick drop in the leadPrebrake demand let a Set+ toward saved go out while the
+    # car ahead was 14 s away and closing; Set- resumed 0.2 s later. No Set+ while closing on a lead inside
+    # this time-to-contact (same 18 s as the prebrake gate). 0 disables.
+    recovery_hold_lead_ttc_s: float = 18.0
     hold_release_delay_s: float = 1.8
     curve_hold_release_delay_s: float = 3.0
     # B1: a downward ratchet must be demanded for this long before it is retained. The click itself
@@ -691,6 +695,9 @@ class BoundedButtonTransport:
         if not self.cfg.enable_saved_restore or not snap.brake_pressed or self.v_cruise_saved_mph is None:
             return
         if self.v_cruise_saved_mph - snap.cluster_mph < self.cfg.saved_restore_min_gap_mph:
+            return
+        # Run 10: the brake bit is set on every CAN frame of a press; record one capture, not 11-26.
+        if (self._mem_mph, self._mem_cluster_mph) == (self.v_cruise_saved_mph, snap.cluster_mph):
             return
         self._mem_mph = self.v_cruise_saved_mph
         self._mem_cluster_mph = snap.cluster_mph
@@ -1120,6 +1127,12 @@ class BoundedButtonTransport:
             if abs(snap.lat_accel_ms2) > self.cfg.recovery_max_lat_accel_ms2:
                 return ActionCommand(
                     button=None, reason="recovery_gated_lat_accel", target_mph=effective_target,
+                    saved_mph=self.v_cruise_saved_mph, source=decision.source,
+                    pending_dec=self.pending_dec, pending_inc=self.pending_inc,
+                )
+            if 0.0 < decision.ttc_s <= self.cfg.recovery_hold_lead_ttc_s:
+                return ActionCommand(
+                    button=None, reason="recovery_held_closing_lead", target_mph=effective_target,
                     saved_mph=self.v_cruise_saved_mph, source=decision.source,
                     pending_dec=self.pending_dec, pending_inc=self.pending_inc,
                 )
