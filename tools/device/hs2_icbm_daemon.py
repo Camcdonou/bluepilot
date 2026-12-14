@@ -30,6 +30,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import collections
 import dataclasses
 import glob
 import json
@@ -373,6 +374,9 @@ class DaemonConfig:
     # Anti-surge tuning
     antisurge_min_gap_mph: float = 3.5
     antisurge_ramp_interval_s: float = 1.0
+    antisurge_lead_max_d_m: float = 100.0  # a lead this close that holds us >= min_gap under saved "limits" us
+    antisurge_lead_jump_m: float = 8.0     # dRel this much farther than the limiting lead = the lead changed
+    antisurge_lead_left_persist_s: float = 0.25  # ...for this long: one-tick radar dropouts are not a lane change
     # Auto-resume tuning
     auto_resume_standstill_s: float = 2.5
     auto_resume_lead_v_ms: float = 0.7
@@ -429,6 +433,10 @@ class TargetArbitrator:
         self._antisurge_cap_mph: float = 255.0
         self._antisurge_last_step_t: float = 0.0
         self._prev_lead_limited: bool = False
+        self._prev_lead_d_m: float = 0.0
+        self._antisurge_saved_mph: int = 0
+        self._limit_ref_t: float = -1e9
+        self._lead_left_since: float | None = None
 
     def reset(self) -> None:
         self._curve_start_t = None
@@ -442,6 +450,10 @@ class TargetArbitrator:
         self._antisurge_cap_mph = 255.0
         self._antisurge_last_step_t = 0.0
         self._prev_lead_limited = False
+        self._prev_lead_d_m = 0.0
+        self._antisurge_saved_mph = 0
+        self._limit_ref_t = -1e9
+        self._lead_left_since = None
 
     def compute(self, snap: VehicleSnapshot, saved_mph: int) -> TargetDecision:
         v_ego_mph = snap.v_ego_ms * MS_TO_MPH
@@ -580,23 +592,72 @@ class TargetArbitrator:
         else:
             self._lead_prebrake_start_t = None
 
-        # 6. Phase 3B: Lane-change / lead-clear anti-surge
+        # 6. Phase 3B: Lane-change / lead-clear anti-surge. Held behind a slower car with the set speed
+        # well above ours, the Ford takes the whole gap back as soon as that car leaves (runs 11-12: +10..17
+        # mph at up to 1.4 m/s^2). Signalling, or the lead vanishing / changing to a farther one, caps the
+        # set speed at v+2 and climbs it 1 mph per ramp interval back to saved.
         if self.cfg.enable_antisurge:
-            lead_limited = snap.lead_status and (saved_mph - v_ego_mph) >= self.cfg.antisurge_min_gap_mph
+            lead_limited = (
+                snap.lead_status
+                and snap.lead_d_rel_m < self.cfg.antisurge_lead_max_d_m
+                and (saved_mph - v_ego_mph) >= self.cfg.antisurge_min_gap_mph
+            )
             blinker = snap.left_blinker or snap.right_blinker
-            lead_cleared = self._prev_lead_limited and (not snap.lead_status)
-            if (blinker and lead_limited) or lead_cleared:
+            # The limiting lead is gone, or replaced by one >= jump farther, measured against the last tick it
+            # limited us, and still so after persist_s (runs 11-12 replay: two one-tick dropouts each pressed
+            # Set- 15-19 times under a per-tick rule).
+            left_now = (snap.now - self._limit_ref_t) <= 1.0 + self.cfg.antisurge_lead_left_persist_s and (
+                (not snap.lead_status)
+                or (snap.lead_d_rel_m - self._prev_lead_d_m) >= self.cfg.antisurge_lead_jump_m
+            )
+            if left_now:
+                if self._lead_left_since is None:
+                    self._lead_left_since = snap.now
+            else:
+                self._lead_left_since = None
+                if lead_limited:
+                    self._limit_ref_t = snap.now
+                    self._prev_lead_d_m = snap.lead_d_rel_m
+            lead_left = (
+                self._lead_left_since is not None
+                and (snap.now - self._lead_left_since) >= self.cfg.antisurge_lead_left_persist_s
+            )
+            if (blinker and lead_limited) or lead_left:
                 if not self._antisurge_active:
                     self._antisurge_active = True
                     self._antisurge_cap_mph = max(self.cfg.floor_mph, math.ceil(v_ego_mph) + 2)
+                    if snap.cluster_mph < saved_mph:
+                        # The daemon already holds the set speed down (prebrake hold or a recovery climbing back):
+                        # cap from there, never press it lower -- a Set+ just sent would reverse within 0.2 s
+                        # (runs 11-12 replay, t 18480 / 18657). +1 covers a Set+ already in flight.
+                        self._antisurge_cap_mph = max(self._antisurge_cap_mph, float(snap.cluster_mph + 1))
                     self._antisurge_last_step_t = snap.now
+                    self._antisurge_saved_mph = saved_mph
             self._prev_lead_limited = lead_limited
+            if self._antisurge_active and saved_mph != self._antisurge_saved_mph:
+                # The driver chose a new set speed: theirs wins (guard; the transport's driver yield already
+                # covers the tested case).
+                self._antisurge_active = False
 
             if self._antisurge_active:
-                if not blinker and not snap.lead_status:
-                    if (snap.now - self._antisurge_last_step_t) >= self.cfg.antisurge_ramp_interval_s:
-                        self._antisurge_cap_mph += 1.0
-                        self._antisurge_last_step_t = snap.now
+                # Climb unless signalling, or a near lead in the new lane is slower than the cap allows
+                # (cap stops at its speed + lead_follow_cap_margin, like C3). The old rule froze on ANY
+                # lead, so a car 90 m ahead kept the set speed low indefinitely.
+                catching = (
+                    snap.lead_status
+                    and snap.lead_d_rel_m < self.cfg.lead_follow_cap_max_d_m
+                    and self._antisurge_cap_mph
+                    >= max(0.0, snap.lead_v_ms) * MS_TO_MPH + self.cfg.lead_follow_cap_margin_mph
+                )
+                if blinker or catching:
+                    self._antisurge_last_step_t = snap.now
+                elif self._antisurge_cap_mph > snap.cluster_mph:
+                    # Wait for the set speed to reach the cap (recovery dwell, pacing); the next step is a full
+                    # interval after it does, or the cap runs ahead and the Set+ come in a burst.
+                    self._antisurge_last_step_t = snap.now
+                elif (snap.now - self._antisurge_last_step_t) >= self.cfg.antisurge_ramp_interval_s:
+                    self._antisurge_cap_mph += 1.0
+                    self._antisurge_last_step_t = snap.now
                 cap_int = int(self._antisurge_cap_mph)
                 if cap_int >= saved_mph:
                     self._antisurge_active = False
@@ -957,7 +1018,16 @@ class BoundedButtonTransport:
         self.last_decision = decision
         if 0.0 < decision.ttc_s <= self.cfg.recovery_hold_lead_ttc_s:
             self._last_hold_band_t = snap.now
-        if decision.reduction_active:
+        if decision.reduction_active and decision.source == "antiSurge" and self.hold_source in ("", "antiSurge"):
+            # Anti-surge is its own smooth ramp: track it both ways. Through the latch below, the hold
+            # would stay at the ramp's lowest value until demand rose 6 mph, then Set+ 6 at once -- the
+            # surge it exists to prevent.
+            self.last_reduction_t = snap.now
+            self.hold_target_mph = decision.target_mph
+            self.hold_source = "antiSurge"
+            self._lower_candidate_target = None
+            self._lower_candidate_since = 0.0
+        elif decision.reduction_active:
             self.last_reduction_t = snap.now
             below = self.hold_target_mph is None or decision.target_mph < self.hold_target_mph
             if below:
@@ -1456,6 +1526,349 @@ def autodetect_acm_port() -> str:
     return candidates[0]
 
 
+# ---------------------------------------------------------------------------------------------------
+# Live debug state (read-only side channel for tools/device/hs2_icbm_dash.py)
+# ---------------------------------------------------------------------------------------------------
+# Built from values the control loop already computed, after step() has returned; nothing here is read
+# back by control code. The writer swallows every error: a full disk or a missing directory must never
+# stop the daemon pressing buttons.
+
+LIVE_STATE_RECENT = 8
+
+
+def _r(x: float | None, nd: int = 1) -> float | None:
+    if x is None:
+        return None
+    try:
+        xf = float(x)
+    except (TypeError, ValueError):
+        return None
+    return round(xf, nd) if math.isfinite(xf) else None
+
+
+def build_live_state(
+    t: float,
+    snap: "VehicleSnapshot",
+    cmd: "ActionCommand",
+    dec: "TargetDecision | None",
+    transport: "BoundedButtonTransport",
+    gap_desired_bar: int | None,
+    recent: list[dict[str, Any]],
+    tx_count: int,
+    mode: str,
+    features: dict[str, bool],
+    sense: dict[str, Any] | None = None,
+    a_ego: float | None = None,
+    control: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    lead = snap.lead_status and snap.lead_d_rel_m < 250.0
+    cand = dec.candidate if dec is not None else None
+    return {
+        "t": round(t, 2),
+        "wall": round(time.time(), 2),
+        "mode": mode,
+        "features": features,
+        "engaged": snap.cruise_enabled,
+        "available": snap.cruise_available,
+        "v_mph": _r(snap.v_ego_ms * MS_TO_MPH),
+        "cluster_mph": snap.cluster_mph,
+        "saved_mph": cmd.saved_mph,
+        "saved_src": transport._saved_src,
+        "target_mph": cmd.target_mph,
+        "source": cmd.source,
+        "reason": cmd.reason,
+        "decision": None if dec is None else {
+            "target_mph": dec.target_mph, "source": dec.source, "reduction_active": dec.reduction_active,
+            "reason": dec.reason, "ttc_s": _r(dec.ttc_s), "v_rel_ms": _r(dec.v_rel_ms, 2),
+        },
+        "lead": None if not lead else {
+            "d_m": _r(snap.lead_d_rel_m), "v_mph": _r(snap.lead_v_ms * MS_TO_MPH),
+        },
+        "hold_target_mph": transport.hold_target_mph,
+        "hold_source": transport.hold_source,
+        "pending_dec": transport.pending_dec,
+        "pending_inc": transport.pending_inc,
+        "ack_stalled": transport.ack_stalled,
+        "driver_yield_s": _r(max(0.0, transport.driver_yield_until - snap.now)),
+        "blinker": "L" if snap.left_blinker else ("R" if snap.right_blinker else ""),
+        "gas": snap.gas_pressed,
+        "brake": snap.brake_pressed,
+        "standstill": snap.standstill,
+        "lat_accel": _r(snap.lat_accel_ms2, 2),
+        "gap_bars": snap.gap_bars,
+        "gap_desired": gap_desired_bar,
+        "driver_buttons": list(snap.physical_rx_buttons),
+        "tx_count": tx_count,
+        "recent": list(recent),
+        # Sense view: what openpilot perceives (model) and what BluePilot's curve controllers want.
+        "a_ego": _r(a_ego, 2),
+        "model": sense,
+        "curve": {
+            "vision_on": snap.scc_vision_enabled, "vision_active": snap.scc_vision_active,
+            "vision_mph": _r(snap.scc_vision_v_target_ms * MS_TO_MPH) if snap.scc_vision_v_target_ms < 250 else None,
+            "map_on": snap.scc_map_enabled, "map_active": snap.scc_map_active,
+            "map_mph": _r(snap.scc_map_v_target_ms * MS_TO_MPH) if snap.scc_map_v_target_ms < 250 else None,
+        },
+        "prebrake": None if not cand else {"a_req": cand.get("a_req"), "suppressed": cand.get("suppressed")},
+        "control": control,
+    }
+
+
+def _pts(xs: Any, ys: Any, max_x: float, step: int) -> list[list[float]]:
+    xs, ys = list(xs), list(ys)
+    out = [[round(float(x), 1), round(float(y), 2)] for i, (x, y) in enumerate(zip(xs, ys))
+           if i % step == 0 and x <= max_x]
+    return out
+
+
+def extract_model_sense(m: Any, max_x_m: float = 100.0, horizon_s: float = 6.0) -> dict[str, Any] | None:
+    """What the driving model perceives, for the debug page's Sense view. Never raises; None if unreadable.
+
+    path/lanes/edges are [x forward m, y right m] points in openpilot's model frame (x forward, y right, z down;
+    laneLines run left to right with y increasing). curve_lat is the largest |yaw rate x speed| over the next
+    `horizon_s` along the model's plan, signed like the frame (+ = right, - = left), in m/s^2. Verified on
+    run 11, t 4615: steering -15.3 deg (right turn) with path y +10 m and yaw rate +.
+    """
+    try:
+        path = _pts(m.position.x, m.position.y, max_x_m, 3)
+        lanes = [{"p": round(float(p), 2), "pts": _pts(ln.x, ln.y, max_x_m, 2)}
+                 for ln, p in zip(m.laneLines, m.laneLineProbs)]
+        edges = [_pts(e.x, e.y, max_x_m, 2) for e in m.roadEdges]
+        leads = [{"d_m": _r(ld.x[0]), "v_mph": _r(ld.v[0] * MS_TO_MPH), "p": _r(ld.prob, 2)}
+                 for ld in list(m.leadsV3)[:2] if len(ld.x) and len(ld.v)]
+        t, v, yr = list(m.velocity.t), list(m.velocity.x), list(m.orientationRate.z)
+        lat = [float(w) * float(vv) for tt, vv, w in zip(t, v, yr) if tt <= horizon_s]
+        curve_lat = max(lat, key=abs) if lat else 0.0
+        return {
+            "path": path, "lanes": lanes, "edges": edges, "leads": leads,
+            "desired_accel": _r(m.action.desiredAcceleration, 2),
+            "curve_lat": _r(curve_lat, 2),
+        }
+    except Exception:  # noqa: BLE001 -- debug output must never stop control
+        return None
+
+
+# ---------------------------------------------------------------------------------------------------
+# Runtime feature control (the debug page's Features view)
+# ---------------------------------------------------------------------------------------------------
+# The page server writes one request at a time to a JSON file: {"seq": n, "paused": bool?, "features":
+# {name: bool}?}. The daemon polls it once a second and applies each new seq once. Rules, enforced here and
+# nowhere else:
+#   * turning a feature OFF (or pausing) is accepted at any time. The feature stops at once; if it was the
+#     one holding the set speed down, the speed the cluster will land on becomes the driver's set speed, so
+#     nothing climbs back on its own. Presses already sent keep their ACK credit.
+#   * turning a feature ON (or resuming) is accepted only with cruise off or at a standstill; otherwise it is
+#     rejected and reported, never queued for later.
+#   * nothing is persisted: a daemon (re)start ignores the file and uses the boot flags.
+
+# page name -> (DaemonConfig attribute, TargetDecision.source it produces, or None)
+RUNTIME_FEATURES: dict[str, tuple[str, str | None]] = {
+    "leadPrebrake": ("enable_lead_prebrake", "leadPrebrake"),
+    "antiSurge": ("enable_antisurge", "antiSurge"),
+    "vtsc": ("enable_vtsc", "sccVision"),
+    "mtsc": ("enable_mtsc", "sccMap"),
+    "sla": ("enable_sla", "sla"),
+    "alphaHint": ("enable_alpha_hint", "alphaHint"),
+    "autoResume": ("enable_auto_resume", None),
+    "savedRestore": ("enable_saved_restore", None),
+    "dynamicGap": ("enable_dynamic_gap", None),
+}
+CONTROL_POLL_S = 1.0
+
+
+class RuntimeControl:
+    def __init__(self, cfg: DaemonConfig, transport: "BoundedButtonTransport",
+                 gap_ctrl: "DynamicGapController | None" = None, path: str | None = None):
+        self.cfg = cfg
+        self.transport = transport
+        self.gap_ctrl = gap_ctrl
+        self.path = path
+        self.boot = {k: bool(getattr(cfg, attr)) for k, (attr, _) in RUNTIME_FEATURES.items()}
+        # Dynamic gap needs the `can` subscription, which is chosen at start-up.
+        self.available = {k: True for k in RUNTIME_FEATURES}
+        self.available["dynamicGap"] = self.boot["dynamicGap"]
+        self.paused = False
+        self.seq = 0
+        self.last: dict[str, Any] | None = None
+        self.errors = 0
+        self._next_poll_t = -1e9
+        self._last_reduction_src = ""
+        # A request left over from before this start is history, not an instruction.
+        req = self._read()
+        if req is not None:
+            self.seq = int(req.get("seq", 0) or 0)
+
+    # -- helpers ------------------------------------------------------------------------------------
+    def effective(self) -> dict[str, bool]:
+        return {k: bool(getattr(self.cfg, attr)) for k, (attr, _) in RUNTIME_FEATURES.items()}
+
+    @staticmethod
+    def can_enable(snap: "VehicleSnapshot") -> bool:
+        return (not snap.cruise_enabled) or snap.standstill
+
+    def step(self, snap: "VehicleSnapshot") -> "ActionCommand":
+        """The transport step, or nothing at all while paused (the transport is reset on resume)."""
+        if self.paused:
+            self.transport.events = []
+            self.transport.last_decision = None
+            return ActionCommand(button=None, reason="paused", target_mph=snap.cluster_mph,
+                                 saved_mph=self.transport.v_cruise_saved_mph or snap.cluster_mph)
+        cmd = self.transport.step(snap)
+        self.observe(self.transport.last_decision)
+        return cmd
+
+    def observe(self, dec: "TargetDecision | None") -> None:
+        """Called every tick with the transport's decision: remembers which rule last held the speed down."""
+        if dec is not None and dec.reduction_active:
+            self._last_reduction_src = dec.source
+
+    def state(self, snap: "VehicleSnapshot") -> dict[str, Any]:
+        eff = self.effective()
+        return {
+            "enabled": bool(self.path),
+            "paused": self.paused,
+            "seq": self.seq,
+            "can_enable": self.can_enable(snap),
+            "features": {k: {"on": eff[k], "boot": self.boot[k], "available": self.available[k]} for k in eff},
+            "last": self.last,
+        }
+
+    def _read(self) -> dict[str, Any] | None:
+        if not self.path:
+            return None
+        try:
+            with open(self.path, encoding="utf-8") as fp:
+                req = json.load(fp)
+            return req if isinstance(req, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    # -- polling --------------------------------------------------------------------------------------
+    def poll(self, snap: "VehicleSnapshot") -> list[dict[str, Any]]:
+        """Check the request file at most once a second; apply a new request. Never raises."""
+        if not self.path or snap.now < self._next_poll_t:
+            return []
+        self._next_poll_t = snap.now + CONTROL_POLL_S
+        try:
+            req = self._read()
+            if req is None or int(req.get("seq", 0) or 0) <= self.seq:
+                return []
+            return self.apply(req, snap)
+        except Exception:  # noqa: BLE001 -- a malformed request must never stop control
+            self.errors += 1
+            return []
+
+    def apply(self, req: dict[str, Any], snap: "VehicleSnapshot") -> list[dict[str, Any]]:
+        seq = int(req.get("seq", 0) or 0)
+        accepted: list[str] = []
+        rejected: list[dict[str, str]] = []
+        if "paused" in req and bool(req["paused"]) != self.paused:
+            if req["paused"]:
+                self.paused = True
+                accepted.append("pause")
+            elif self.can_enable(snap):
+                self.paused = False
+                self.transport.reset()
+                if self.gap_ctrl is not None:
+                    self.gap_ctrl.reset()
+                accepted.append("resume")
+            else:
+                rejected.append({"name": "resume", "why": "cruise is on: resume with cruise off or stopped"})
+        feats = req.get("features") or {}
+        if not isinstance(feats, dict):
+            feats = {}
+        for name, want in feats.items():
+            if name not in RUNTIME_FEATURES:
+                rejected.append({"name": str(name)[:40], "why": "unknown feature"})
+                continue
+            attr = RUNTIME_FEATURES[name][0]
+            if bool(want) == bool(getattr(self.cfg, attr)):
+                continue
+            if not want:
+                self._disable(name, snap)
+                accepted.append(f"{name}:off")
+            elif not self.available[name]:
+                rejected.append({"name": name, "why": "needs a daemon restart with it on"})
+            elif not self.can_enable(snap):
+                rejected.append({"name": name, "why": "cruise is on: turn on with cruise off or stopped"})
+            else:
+                self._clean_arbitrator(name)
+                setattr(self.cfg, attr, True)
+                accepted.append(f"{name}:on")
+        self.seq = seq
+        self.last = {"seq": seq, "accepted": accepted, "rejected": rejected}
+        return [{"event": "control", "seq": seq, "accepted": accepted, "rejected": rejected,
+                 "paused": self.paused, "features": self.effective(),
+                 "cruise": snap.cruise_enabled, "v_mph": round(snap.v_ego_ms * MS_TO_MPH, 1),
+                 "saved_mph": self.transport.v_cruise_saved_mph, "cluster_mph": snap.cluster_mph}]
+
+    # -- clean exits ----------------------------------------------------------------------------------
+    def _clean_arbitrator(self, name: str) -> None:
+        arb = self.transport.arbitrator
+        if name in ("vtsc", "mtsc"):
+            arb._curve_start_t, arb._curve_last_seen_t, arb._curve_active = None, -1e9, False
+        elif name == "alphaHint":
+            arb._alpha_start_t, arb._alpha_active = None, False
+        elif name == "leadPrebrake":
+            arb._lead_prebrake_start_t = None
+        elif name == "antiSurge":
+            arb._antisurge_active, arb._antisurge_cap_mph, arb._antisurge_saved_mph = False, 255.0, 0
+            arb._lead_left_since = None
+
+    def _disable(self, name: str, snap: "VehicleSnapshot") -> None:
+        attr, src = RUNTIME_FEATURES[name]
+        setattr(self.cfg, attr, False)
+        tp = self.transport
+        if src is not None:
+            self._clean_arbitrator(name)
+            holding = tp.hold_source == src or self._last_reduction_src == src
+            if holding:
+                tp.hold_target_mph = None
+                tp.hold_source = ""
+                tp._lower_candidate_target = None
+                tp._lower_candidate_since = 0.0
+                if snap.cruise_enabled and tp.v_cruise_saved_mph is not None:
+                    landing = snap.cluster_mph - tp.pending_dec + tp.pending_inc
+                    if landing < tp.v_cruise_saved_mph:
+                        tp.v_cruise_saved_mph = max(self.cfg.floor_mph, landing)
+                        tp._saved_src = "feature_off"
+                self._last_reduction_src = ""
+        elif name == "savedRestore":
+            tp._clear_memory("feature_off")
+        elif name == "autoResume":
+            tp._standstill_since = None
+            tp._standstill_lead_d_m = None
+        elif name == "dynamicGap" and self.gap_ctrl is not None:
+            self.gap_ctrl.reset()
+
+
+class LiveStateWriter:
+    """Writes the live state as one JSON file, atomically, at most `hz` times a second."""
+
+    def __init__(self, path: str | None, hz: float = 4.0):
+        self.path = path
+        self.interval = 1.0 / hz if hz > 0 else 0.0
+        self.last_t = -1e9
+        self.errors = 0
+
+    def due(self, now: float) -> bool:
+        return bool(self.path) and (now - self.last_t) >= self.interval
+
+    def write(self, now: float, state: dict[str, Any]) -> bool:
+        if not self.path:
+            return False
+        self.last_t = now
+        try:
+            tmp = f"{self.path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fp:
+                json.dump(state, fp, separators=(",", ":"))
+            os.replace(tmp, self.path)
+            return True
+        except Exception:  # noqa: BLE001 -- see block comment: debug output must never stop control
+            self.errors += 1
+            return False
+
+
 def run_daemon(args: argparse.Namespace) -> int:
     sys.path[:0] = ["/data/openpilot", "/data/openpilot/openpilot"]
     import cereal.messaging as messaging
@@ -1505,6 +1918,17 @@ def run_daemon(args: argparse.Namespace) -> int:
         services.append("can")
     sm = messaging.SubMaster(services)
     log_fp = open(args.log_jsonl, "a", encoding="utf-8") if args.log_jsonl else None
+
+    control = RuntimeControl(cfg, transport, gap_ctrl, getattr(args, "control", None))
+    live = LiveStateWriter(getattr(args, "live_state", None), getattr(args, "live_state_hz", 4.0))
+    live_recent: collections.deque[dict[str, Any]] = collections.deque(maxlen=LIVE_STATE_RECENT)
+    live_mode = "dry-run" if dry_run else "live-tx"
+    live_features = {
+        "leadPrebrake": cfg.enable_lead_prebrake, "antiSurge": cfg.enable_antisurge,
+        "autoResume": cfg.enable_auto_resume, "savedRestore": cfg.enable_saved_restore,
+        "dynamicGap": cfg.enable_dynamic_gap, "mtsc": cfg.enable_mtsc, "vtsc": cfg.enable_vtsc,
+        "alphaHint": cfg.enable_alpha_hint,
+    }
 
     link.open()
     t_start = time.monotonic()
@@ -1587,7 +2011,16 @@ def run_daemon(args: argparse.Namespace) -> int:
                 physical_rx_buttons=tuple(phys_hits),
             )
 
-            cmd = transport.step(snap)
+            ctl_events = control.poll(snap)
+            if ctl_events:
+                for ev in ctl_events:
+                    print(f"[HS2-ICBM] CONTROL seq={ev['seq']} accepted={ev['accepted']} rejected={ev['rejected']}",
+                          flush=True)
+                if log_fp:
+                    for ev in ctl_events:
+                        log_fp.write(json.dumps({"t": round(now - t_start, 3), **ev}) + "\n")
+                    log_fp.flush()
+            cmd = control.step(snap)
             if log_fp and transport.events:
                 for ev in transport.events:
                     log_fp.write(json.dumps({"t": round(now - t_start, 3), **ev}) + "\n")
@@ -1610,7 +2043,7 @@ def run_daemon(args: argparse.Namespace) -> int:
                 or transport.pending_inc > 0
                 or now < transport.driver_yield_until
             )
-            gap_cmd = gap_ctrl.step(snap, busy_with_speed=busy_speed)
+            gap_cmd = None if control.paused else gap_ctrl.step(snap, busy_with_speed=busy_speed)
             if cmd.button is None and gap_cmd is not None:
                 cmd = gap_cmd
             tx_info = ""
@@ -1677,6 +2110,23 @@ def run_daemon(args: argparse.Namespace) -> int:
                     }) + "\n")
                     log_fp.flush()
 
+            if cmd.button is not None:
+                live_recent.appendleft({
+                    "t": round(now - t_start, 1), "button": cmd.button,
+                    "ok": tx_info.startswith(("tx:", "dry_run:")), "info": tx_info.split(":")[0],
+                    "source": cmd.source, "reason": cmd.reason, "target_mph": cmd.target_mph,
+                    "cluster_mph": snap.cluster_mph,
+                })
+            if live.due(now):
+                try:
+                    live.write(now, build_live_state(
+                        now - t_start, snap, cmd, dec, transport, gap_ctrl.desired_bar, list(live_recent),
+                        link.tx_count, live_mode, {**live_features, **control.effective()},
+                        sense=extract_model_sense(mv2) if sm.valid["modelV2"] else None,
+                        a_ego=float(cs.aEgo), control=control.state(snap)))
+                except Exception:  # noqa: BLE001 -- debug output must never stop control
+                    live.errors += 1
+
             if (now - last_status_t) >= args.status_interval_s:
                 last_status_t = now
                 gap_str = f" gap={snap.gap_bars}->{gap_ctrl.desired_bar or '-'}(w={snap.wiper_stat})" if cfg.enable_dynamic_gap else ""
@@ -1708,6 +2158,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seconds", type=float, default=0.0, help="Run for N seconds then exit (0 = indefinite)")
     p.add_argument("--status-interval-s", type=float, default=5.0, help="Heartbeat status print interval (s)")
     p.add_argument("--log-jsonl", default="/tmp/hs2_icbm.jsonl", help="JSONL event log path")
+    p.add_argument("--live-state", default=None,
+                   help="Write a read-only live debug state JSON here (e.g. /dev/shm/hs2_icbm_state.json)")
+    p.add_argument("--control", default=None,
+                   help="Runtime feature-control request file written by hs2_icbm_dash.py (off when unset)")
+    p.add_argument("--live-state-hz", type=float, default=4.0, help="Live debug state write rate (default: 4)")
     p.add_argument("--no-mtsc", action="store_true", help="Disable BluePilot MTSC target")
     p.add_argument("--no-vtsc", action="store_true", help="Disable BluePilot VTSC target")
     p.add_argument("--enable-sla", action="store_true", help="Enable Speed Limit Assist target")

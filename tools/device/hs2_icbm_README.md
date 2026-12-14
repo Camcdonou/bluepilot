@@ -114,6 +114,15 @@ ssh comma@<device> 'tmux new -d -s hs2_icbm "/usr/local/venv/bin/python /data/hs
   --log-jsonl /data/hs2_icbm_live.jsonl 2>&1 | tee /data/hs2_icbm_live.log"'
 ```
 
+Live debug view (optional, read-only): add `--live-state /dev/shm/hs2_icbm_state.json` to the daemon and run
+`hs2_icbm_dash.py --state /dev/shm/hs2_icbm_state.json` beside it, then open `http://<device>:8099/` on a phone
+on the same network. The daemon writes the file at 4 Hz from values it already computed; a failed write is
+counted and ignored, never raised. The page server only reads that file, with one optional exception: given
+`--control FILE --pin-file FILE` (daemon: `--control FILE`), a PIN-protected `POST /control` can pause ICBM
+or switch a feature. The daemon decides: off any time (if that feature was holding the speed down, the
+speed the cluster lands on becomes your set speed, so nothing climbs back), on only with cruise off or
+stopped, refused requests are never retried, and a daemon restart returns to the start-up flags.
+
 Host unit tests (no device needed):
 
 ```bash
@@ -133,7 +142,9 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
     `saved_capture` record per brake press.
   - **Runs 11–12 fixes (hysteresis):** the recovery hold widened to 25 s, a 3 s wait before any `Set+`
     after the daemon's last `Set−`, and recovery capped at a closing lead's speed + 3 mph. On the truck
-    since 2026-12-13 (md5 `888449a2…`), not yet driven. A replay of runs 11–12 through this code (96 %
+    since 2026-12-13 (md5 `888449a2…`; then `f7ed2e94…`, which adds the live debug feed and the anti-surge
+    fixes with anti-surge still off; since 2026-12-14 `127f4ab0…`, which adds PIN-gated runtime feature
+    switches for the phone page, `hs2_icbm_dash.py` `a73d5ceb…`), not yet driven. A replay of runs 11–12 through this code (96 %
     of the real presses reproduced) gave 0 reversals vs 9 under the run-10 rules.
 - One drive on B1–B4 (daemon md5 `c8ec0e2e…`, B4 on, 2026-12-13): 3/3 restores, the `Res` premise held, no
   pedal after any suppressed far lead; 4 fast reversals in one lead-following stretch, which the run-10 fixes

@@ -1349,5 +1349,448 @@ class TestRuns11And12Hysteresis(unittest.TestCase):
         self.assertEqual(new[1], "set_dec")
         self.assertEqual(new, old)
 
+
+class TestAntiSurge(unittest.TestCase):
+    """Owner report 2026-12-13: set 45, held at ~35 behind a car, change lanes -> the Ford shoots up to 45.
+    Runs 11-12: +10..17 mph at up to 1.4 m/s^2 after the lead left. Anti-surge caps at v+2 and climbs."""
+
+    _drive = staticmethod(TestRuns11And12Hysteresis._drive)
+
+    @staticmethod
+    def _tr(**kw) -> "d.BoundedButtonTransport":
+        cfg = dict(enable_alpha_hint=False, enable_mtsc=False, enable_lead_prebrake=True, enable_antisurge=True)
+        cfg.update(kw)
+        return d.BoundedButtonTransport(d.DaemonConfig(**cfg))
+
+    def _lane_change(self, tr, new_lead=None, secs_after=20.0):
+        """35 mph behind a same-speed car 30 m ahead with 45 set; signal 3 s; then the old lead is gone."""
+        follow = lambda _t: (30.0, 0.0)
+        t, clus, tx0 = self._drive(tr, 0.0, 45, 2.0, 35.0, lead=follow)
+        t, clus, tx1 = self._drive(tr, t, clus, 3.0, 35.0, lead=follow, extra=lambda _t: dict(left_blinker=True))
+        t_clear = t
+        t, clus, tx2 = self._drive(tr, t, clus, secs_after, 35.0, lead=new_lead)
+        return t_clear, clus, tx0 + tx1 + tx2
+
+    def test_signal_behind_a_slower_car_caps_then_climbs_gently(self) -> None:
+        t_clear, clus, tx = self._lane_change(self._tr())
+        decs = [t for t, b in tx if b == "set_dec"]
+        incs = [t for t, b in tx if b == "set_inc"]
+        self.assertGreaterEqual(len(decs), 7, tx)               # 45 -> 37/38 while signalling
+        self.assertTrue(all(t < t_clear for t in decs), tx)    # all of it before the lead leaves
+        self.assertEqual(clus, 45)                             # and back to the driver's speed
+        self.assertEqual(TestRuns11And12Hysteresis._fast_reversals(tx), 0, tx)
+        # gentle: never more than 2 Set+ inside any 2 s (stock Ford: the whole 10 mph at once)
+        self.assertLessEqual(max(sum(1 for u in incs if t <= u < t + 2.0) for t in incs), 2, incs)
+
+    def test_without_antisurge_the_set_speed_stays_at_45(self) -> None:
+        """Proves the test bites: off (as on the truck), nothing caps the set speed, so the Ford surges."""
+        _, _, tx = self._lane_change(self._tr(enable_antisurge=False))
+        self.assertEqual(tx, [])
+
+    def test_lead_changes_to_a_far_faster_car_without_signalling(self) -> None:
+        """No blinker (most run 11-12 cases); the lead jumps 30 -> 90 m. Pre-fix: no trigger (lead still
+        present), and a present lead froze the climb forever."""
+        tr = self._tr()
+        follow = lambda _t: (30.0, 0.0)
+        t, clus, tx0 = self._drive(tr, 0.0, 45, 2.0, 35.0, lead=follow)
+        far_faster = lambda _t: (90.0, -4.0)  # 90 m, pulling away at 4 m/s
+        _, clus, tx1 = self._drive(tr, t, clus, 25.0, 35.0, lead=far_faster)
+        self.assertEqual(tx0, [])
+        self.assertIn("set_dec", [b for _, b in tx1])
+        self.assertEqual(clus, 45)
+
+    def test_driver_raising_the_set_speed_cancels_the_cap(self) -> None:
+        """A driver Set+ during the cap is the new set speed: the daemon never presses it back down."""
+        tr = self._tr()
+        follow = lambda _t: (30.0, 0.0)
+        t, clus, _ = self._drive(tr, 0.0, 45, 2.0, 35.0, lead=follow)
+        t, clus, _ = self._drive(tr, t, clus, 3.0, 35.0, lead=follow, extra=lambda _t: dict(left_blinker=True))
+        self.assertLessEqual(clus, 38)
+        # driver taps Set+ up to 50 (physical buttons: the daemon yields, then takes 50 as the new saved speed)
+        for k in range(12):
+            t = round(t + 0.05, 2)
+            tr.step(make_snap(now=t, v_mph=35.0, cluster_mph=clus + 1 + k, lead_status=True, lead_d_rel_m=30.0,
+                              lead_v_ms=35.0 * d.MPH_TO_MS, physical_rx_buttons=("set_inc",)))
+        clus = 50
+        _, clus, tx = self._drive(tr, t, clus, 10.0, 35.0, lead=follow)
+        self.assertNotIn("set_dec", [b for _, b in tx], tx)
+        self.assertEqual(clus, 50)
+
+    def test_one_tick_lead_dropout_does_not_trigger(self) -> None:
+        """Runs 11-12 replay: single-tick radar dropouts (t 18300, 19043) each pressed Set- 15-19 times."""
+        tr = self._tr()
+        blip = lambda t: None if abs(t - 3.0) < 0.06 else (28.0, 0.0)   # one 50 ms tick with no lead
+        _, _, tx = self._drive(tr, 0.0, 61, 8.0, 37.0, lead=blip)
+        self.assertEqual(tx, [])
+
+    def test_climb_stops_at_a_slower_new_lead_plus_margin(self) -> None:
+        """New lane has a car 50 m ahead at 38 mph: cap stops at 38 + 3, the Ford follows it."""
+        t_clear, clus, tx = self._lane_change(self._tr(), new_lead=lambda _t: (50.0, -3.0 * d.MPH_TO_MS))
+        self.assertIn(clus, (40, 41), tx)
+        self.assertEqual(TestRuns11And12Hysteresis._fast_reversals(tx), 0, tx)
+
+
+class TestLiveState(unittest.TestCase):
+    """The live debug feed is a read-only side channel: it reports, never steers, and never throws."""
+
+    def _run(self):
+        tp = d.BoundedButtonTransport(d.DaemonConfig(enable_lead_prebrake=True))
+        cmd = None
+        for i in range(20):
+            snap = make_snap(now=10.0 + i * 0.05, v_mph=40.0, cluster_mph=45, left_blinker=True,
+                             lead_status=True, lead_d_rel_m=30.0, lead_v_ms=35.0 * d.MPH_TO_MS)
+            cmd = tp.step(snap)
+        return tp, snap, cmd
+
+    def test_state_reports_what_the_loop_saw(self):
+        tp, snap, cmd = self._run()
+        st = d.build_live_state(12.0, snap, cmd, tp.last_decision, tp, 2, [{"button": "set_dec"}], 7, "live-tx",
+                                {"leadPrebrake": True})
+        self.assertTrue(st["engaged"])
+        self.assertEqual(st["blinker"], "L")
+        self.assertEqual(st["cluster_mph"], 45)
+        self.assertAlmostEqual(st["v_mph"], 40.0, places=1)
+        self.assertEqual(st["lead"], {"d_m": 30.0, "v_mph": 35.0})
+        self.assertEqual(st["target_mph"], cmd.target_mph)
+        self.assertEqual(st["source"], cmd.source)
+        self.assertEqual(st["recent"], [{"button": "set_dec"}])
+        json.dumps(st, allow_nan=False)  # must be strict JSON for the phone
+
+    def test_building_state_does_not_touch_the_transport(self):
+        tp, snap, cmd = self._run()
+        before = repr(sorted(vars(tp).items(), key=lambda kv: kv[0]))
+        d.build_live_state(12.0, snap, cmd, tp.last_decision, tp, None, [], 0, "dry-run", {})
+        self.assertEqual(before, repr(sorted(vars(tp).items(), key=lambda kv: kv[0])))
+
+    def test_no_lead_and_inf_values_stay_valid_json(self):
+        tp = d.BoundedButtonTransport(d.DaemonConfig())
+        snap = make_snap(lat_accel_ms2=float("nan"))
+        cmd = tp.step(snap)
+        st = d.build_live_state(1.0, snap, cmd, None, tp, None, [], 0, "dry-run", {})
+        self.assertIsNone(st["lead"])
+        self.assertIsNone(st["decision"])
+        self.assertIsNone(st["lat_accel"])
+        json.dumps(st, allow_nan=False)
+
+    def test_writer_is_throttled_atomic_and_never_raises(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "state.json"
+            w = d.LiveStateWriter(str(path), hz=4.0)
+            self.assertTrue(w.due(0.0))
+            self.assertTrue(w.write(0.0, {"a": 1}))
+            self.assertFalse(w.due(0.1))
+            self.assertTrue(w.due(0.25))
+            self.assertEqual(json.loads(path.read_text()), {"a": 1})
+            self.assertFalse((pathlib.Path(tmp) / "state.json.tmp").exists())
+            bad = d.LiveStateWriter(str(pathlib.Path(tmp) / "missing" / "state.json"))
+            self.assertFalse(bad.write(0.0, {"a": 1}))
+            self.assertEqual(bad.errors, 1)
+        off = d.LiveStateWriter(None)
+        self.assertFalse(off.due(0.0))
+        self.assertFalse(off.write(0.0, {}))
+
+    def test_cli_flags(self):
+        a = d.build_arg_parser().parse_args(["--live-state", "/dev/shm/x.json", "--live-state-hz", "5"])
+        self.assertEqual((a.live_state, a.live_state_hz), ("/dev/shm/x.json", 5.0))
+        self.assertIsNone(d.build_arg_parser().parse_args([]).live_state)
+
+
+def fake_model(curve_right_ms2: float = 1.0):
+    """A modelV2 stand-in with the fields extract_model_sense reads (shapes as in a real rlog)."""
+    from types import SimpleNamespace as NS
+    ts = [i * 10.0 / 32 for i in range(33)]
+    xs = [i * i * 0.15 for i in range(33)]
+    v = [16.0] * 33
+    line = lambda off: NS(x=xs, y=[off] * 33)
+    return NS(
+        position=NS(x=xs, y=[0.0] * 33),
+        laneLines=[line(-5.4), line(-1.8), line(1.8), line(5.4)], laneLineProbs=[0.1, 0.9, 0.8, 0.05],
+        roadEdges=[line(-7.0), line(7.0)],
+        leadsV3=[NS(x=[30.0], v=[13.0], prob=0.97)],
+        velocity=NS(t=ts, x=v), orientationRate=NS(z=[curve_right_ms2 / 16.0] * 33),
+        action=NS(desiredAcceleration=-0.8),
+    )
+
+
+class TestModelSense(unittest.TestCase):
+    def test_extracts_path_lanes_lead_curve_and_accel(self):
+        m = d.extract_model_sense(fake_model(1.2))
+        self.assertTrue(all(x <= 100.0 for x, _ in m["path"]))
+        self.assertEqual([ln["p"] for ln in m["lanes"]], [0.1, 0.9, 0.8, 0.05])
+        self.assertEqual(len(m["edges"]), 2)
+        self.assertEqual(m["leads"][0]["d_m"], 30.0)
+        self.assertAlmostEqual(m["leads"][0]["v_mph"], 13.0 * d.MS_TO_MPH, places=0)
+        self.assertAlmostEqual(m["curve_lat"], 1.2, places=2)  # + = right: openpilot frame is y right, z down
+        self.assertEqual(m["desired_accel"], -0.8)
+        json.dumps(m, allow_nan=False)
+
+    def test_left_curve_is_negative(self):
+        self.assertAlmostEqual(d.extract_model_sense(fake_model(-2.0))["curve_lat"], -2.0, places=2)
+
+    def test_unreadable_model_gives_none_not_an_exception(self):
+        self.assertIsNone(d.extract_model_sense(object()))
+
+    def test_state_carries_sense_curve_and_prebrake(self):
+        tp = d.BoundedButtonTransport(d.DaemonConfig())
+        snap = make_snap(scc_vision_enabled=True, scc_vision_active=True, scc_vision_v_target_ms=15.0)
+        cmd = tp.step(snap)
+        st = d.build_live_state(1.0, snap, cmd, tp.last_decision, tp, None, [], 0, "dry-run", {},
+                                sense=d.extract_model_sense(fake_model()), a_ego=-0.4)
+        self.assertEqual(st["a_ego"], -0.4)
+        self.assertEqual(st["model"]["desired_accel"], -0.8)
+        self.assertTrue(st["curve"]["vision_active"])
+        self.assertAlmostEqual(st["curve"]["vision_mph"], 15.0 * d.MS_TO_MPH, places=0)
+        self.assertIsNone(st["curve"]["map_mph"])
+        json.dumps(st, allow_nan=False)
+
+
+class ToyDrive:
+    """Closed loop for control tests: the cluster follows each daemon press 0.15 s later."""
+
+    def __init__(self, cfg: "d.DaemonConfig", cluster: int = 45, path: str | None = None):
+        self.cfg = cfg
+        self.tp = d.BoundedButtonTransport(cfg)
+        self.gap = d.DynamicGapController(cfg)
+        self.rc = d.RuntimeControl(cfg, self.tp, self.gap, path)
+        self.cluster, self.t, self.acks, self.presses = cluster, 10.0, [], []
+
+    def tick(self, v_mph: float = 45.0, **kw):
+        self.t += 0.05
+        for a in [a for a in self.acks if a[0] <= self.t]:
+            self.cluster += a[1]
+            self.acks.remove(a)
+        snap = make_snap(now=self.t, v_mph=v_mph, cluster_mph=self.cluster, **kw)
+        self.rc.poll(snap)
+        cmd = self.rc.step(snap)
+        if cmd.button in ("set_dec", "set_inc"):
+            self.acks.append((self.t + 0.15, -1 if cmd.button == "set_dec" else 1))
+            self.presses.append((round(self.t, 2), cmd.button, cmd.source))
+        return snap, cmd
+
+    def follow_closing_lead(self, secs: float, start_d: float = 60.0):
+        d_m = start_d
+        for _ in range(int(secs / 0.05)):
+            d_m = max(8.0, d_m - 0.05 * 15 * d.MPH_TO_MS)
+            snap, cmd = self.tick(lead_status=True, lead_d_rel_m=d_m, lead_v_ms=30 * d.MPH_TO_MS)
+        return snap
+
+
+class TestRuntimeControl(unittest.TestCase):
+    """Features view: off any time with a clean exit, on only with cruise off or stopped, nothing queued."""
+
+    def test_turning_off_the_rule_holding_the_speed_down_adopts_the_landing_speed_and_never_climbs(self):
+        drv = ToyDrive(d.DaemonConfig(enable_lead_prebrake=True))
+        snap = drv.follow_closing_lead(1.0)  # mid-burst: some presses still in flight
+        self.assertEqual(drv.tp.hold_source or drv.rc._last_reduction_src, "leadPrebrake")
+        landing = snap.cluster_mph - drv.tp.pending_dec + drv.tp.pending_inc
+        ev = drv.rc.apply({"seq": 1, "features": {"leadPrebrake": False}}, snap)
+        self.assertEqual(ev[0]["accepted"], ["leadPrebrake:off"])
+        self.assertFalse(drv.cfg.enable_lead_prebrake)
+        self.assertEqual(drv.tp.v_cruise_saved_mph, landing)
+        self.assertEqual(drv.tp._saved_src, "feature_off")
+        n = len(drv.presses)
+        drv.follow_closing_lead(15.0, start_d=40.0)
+        self.assertEqual(drv.presses[n:], [], "no press of any kind after the clean exit")
+        self.assertEqual(drv.cluster, landing)
+
+    def test_turning_off_with_a_press_in_flight_keeps_its_credit_and_lands_exactly(self):
+        drv = ToyDrive(d.DaemonConfig(enable_lead_prebrake=True))
+        d_m = 60.0
+        for _ in range(200):
+            d_m = max(8.0, d_m - 0.05 * 15 * d.MPH_TO_MS)
+            snap, _ = drv.tick(lead_status=True, lead_d_rel_m=d_m, lead_v_ms=30 * d.MPH_TO_MS)
+            if drv.tp.pending_dec > 0 and snap.cluster_mph < 43:
+                break
+        self.assertGreater(drv.tp.pending_dec, 0)
+        landing = snap.cluster_mph - drv.tp.pending_dec
+        drv.rc.apply({"seq": 1, "features": {"leadPrebrake": False}}, snap)
+        self.assertEqual(drv.tp.v_cruise_saved_mph, landing)
+        self.assertGreater(drv.tp.pending_dec, 0, "the in-flight press keeps its ACK credit")
+        n = len(drv.presses)
+        for _ in range(200):
+            d_m = max(8.0, d_m - 0.05 * 15 * d.MPH_TO_MS)
+            drv.tick(lead_status=True, lead_d_rel_m=d_m, lead_v_ms=30 * d.MPH_TO_MS)
+        self.assertEqual(drv.presses[n:], [])
+        self.assertEqual((drv.cluster, drv.tp.v_cruise_saved_mph, drv.tp._saved_src), (landing, landing, "feature_off"))
+
+    def test_turning_off_an_idle_rule_changes_nothing_else(self):
+        drv = ToyDrive(d.DaemonConfig(enable_lead_prebrake=True, enable_auto_resume=True))
+        snap, _ = drv.tick()
+        drv.rc.apply({"seq": 1, "features": {"autoResume": False}}, snap)
+        self.assertFalse(drv.cfg.enable_auto_resume)
+        self.assertTrue(drv.cfg.enable_lead_prebrake)
+        self.assertEqual(drv.tp.v_cruise_saved_mph, 45)
+
+    def test_turning_on_is_refused_while_moving_with_cruise_on(self):
+        drv = ToyDrive(d.DaemonConfig())
+        snap, _ = drv.tick()
+        ev = drv.rc.apply({"seq": 1, "features": {"antiSurge": True}}, snap)
+        self.assertFalse(drv.cfg.enable_antisurge)
+        self.assertEqual(ev[0]["rejected"][0]["name"], "antiSurge")
+
+    def test_turning_on_is_allowed_with_cruise_off_or_stopped(self):
+        drv = ToyDrive(d.DaemonConfig())
+        off, _ = drv.tick(cruise_enabled=False)
+        drv.rc.apply({"seq": 1, "features": {"antiSurge": True}}, off)
+        self.assertTrue(drv.cfg.enable_antisurge)
+        stopped, _ = drv.tick(v_mph=0.0)
+        drv.rc.apply({"seq": 2, "features": {"leadPrebrake": True}}, stopped)
+        self.assertTrue(drv.cfg.enable_lead_prebrake)
+
+    def test_a_refused_request_is_never_applied_later(self):
+        drv = ToyDrive(d.DaemonConfig(enable_auto_resume=True))
+        moving, _ = drv.tick()
+        drv.rc.apply({"seq": 1, "features": {"antiSurge": True}}, moving)
+        stopped, _ = drv.tick(v_mph=0.0)
+        drv.rc.apply({"seq": 2, "features": {"autoResume": False}}, stopped)
+        self.assertFalse(drv.cfg.enable_antisurge)
+        drv.rc.apply({"seq": 2, "features": {"antiSurge": True}}, stopped)  # same seq: ignored by poll
+        self.assertEqual(drv.rc.seq, 2)
+
+    def test_pause_stops_every_press_and_resume_needs_cruise_off(self):
+        drv = ToyDrive(d.DaemonConfig(enable_lead_prebrake=True))
+        snap, _ = drv.tick()
+        drv.rc.apply({"seq": 1, "paused": True}, snap)
+        drv.follow_closing_lead(8.0)
+        self.assertEqual(drv.presses, [])
+        moving, _ = drv.tick()
+        ev = drv.rc.apply({"seq": 2, "paused": False}, moving)
+        self.assertTrue(drv.rc.paused)
+        self.assertEqual(ev[0]["rejected"][0]["name"], "resume")
+        off, _ = drv.tick(cruise_enabled=False)
+        drv.rc.apply({"seq": 3, "paused": False}, off)
+        self.assertFalse(drv.rc.paused)
+
+    def test_dynamic_gap_cannot_be_turned_on_if_off_at_start(self):
+        drv = ToyDrive(d.DaemonConfig(enable_dynamic_gap=False))
+        off, _ = drv.tick(cruise_enabled=False)
+        ev = drv.rc.apply({"seq": 1, "features": {"dynamicGap": True}}, off)
+        self.assertFalse(drv.cfg.enable_dynamic_gap)
+        self.assertIn("restart", ev[0]["rejected"][0]["why"])
+
+    def test_saved_restore_off_clears_its_memory(self):
+        drv = ToyDrive(d.DaemonConfig(enable_saved_restore=True))
+        drv.tp._mem_mph, drv.tp._mem_cluster_mph = 45, 30
+        snap, _ = drv.tick()
+        drv.rc.apply({"seq": 1, "features": {"savedRestore": False}}, snap)
+        self.assertIsNone(drv.tp._mem_mph)
+
+    def test_file_polling_ignores_old_and_malformed_requests(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "control.json"
+            path.write_text(json.dumps({"seq": 5, "features": {"leadPrebrake": False}}))
+            drv = ToyDrive(d.DaemonConfig(enable_lead_prebrake=True), path=str(path))
+            drv.tick()
+            self.assertTrue(drv.cfg.enable_lead_prebrake, "a request from before start is not applied")
+            path.write_text("{not json")
+            for _ in range(30):
+                drv.tick()
+            path.write_text(json.dumps({"seq": 6, "features": {"leadPrebrake": False, "bogus": True}}))
+            for _ in range(30):
+                drv.tick()
+            self.assertFalse(drv.cfg.enable_lead_prebrake)
+            self.assertEqual(drv.rc.last["rejected"], [{"name": "bogus", "why": "unknown feature"}])
+            st = drv.rc.state(make_snap())
+            self.assertEqual(st["features"]["leadPrebrake"], {"on": False, "boot": True, "available": True})
+            json.dumps(st, allow_nan=False)
+
+    def test_dash_feature_list_matches_daemon(self):
+        import hs2_icbm_dash as dash
+        self.assertEqual(set(dash.CONTROL_FEATURES), set(d.RUNTIME_FEATURES))
+
+
+class TestDashControl(unittest.TestCase):
+    def _gate(self, tmp, pin: str | None = "4711"):
+        import hs2_icbm_dash as dash
+        pin_path = pathlib.Path(tmp) / "pin"
+        if pin is not None:
+            pin_path.write_text(pin + "\n")
+        return dash.ControlGate(str(pathlib.Path(tmp) / "control.json"), str(pin_path))
+
+    def test_no_pin_file_means_control_is_off(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self._gate(tmp, pin=None).handle(b'{"pin":"","paused":true}')
+            self.assertEqual(code, 403)
+            self.assertFalse((pathlib.Path(tmp) / "control.json").exists())
+
+    def test_good_pin_writes_one_numbered_request(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            g = self._gate(tmp)
+            c1, o1 = g.handle(b'{"pin":"4711","features":{"antiSurge":false}}')
+            c2, o2 = g.handle(b'{"pin":"4711","paused":true}')
+            self.assertEqual((c1, c2), (202, 202))
+            self.assertGreater(o2["seq"], o1["seq"])
+            req = json.loads((pathlib.Path(tmp) / "control.json").read_text())
+            self.assertEqual(req, {"paused": True, "seq": o2["seq"]})  # one request, not a merged state
+
+    def test_bad_requests_are_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            g = self._gate(tmp)
+            for body in (b'{"pin":"4711","features":{"selfDrive":true}}', b'{"pin":"4711","features":{"sla":1}}',
+                         b'{"pin":"4711"}', b'not json', b'{"pin":"4711","paused":"yes"}'):
+                self.assertEqual(g.handle(body)[0], 400, body)
+
+    def test_wrong_pins_lock_the_endpoint(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            g = self._gate(tmp)
+            for _ in range(5):
+                self.assertEqual(g.handle(b'{"pin":"0000","paused":true}')[0], 403)
+            self.assertEqual(g.handle(b'{"pin":"4711","paused":true}')[0], 429)
+            self.assertFalse((pathlib.Path(tmp) / "control.json").exists())
+
+    def test_http_control_endpoint(self):
+        import tempfile, threading, urllib.error, urllib.request
+        import hs2_icbm_dash as dash
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = dash.http.server.ThreadingHTTPServer(
+                ("localhost", 0), dash.make_handler(str(pathlib.Path(tmp) / "state.json"), self._gate(tmp)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://localhost:{srv.server_address[1]}"
+            try:
+                post = lambda path, body: urllib.request.urlopen(urllib.request.Request(
+                    base + path, data=body, method="POST", headers={"Content-Type": "application/json"}))
+                self.assertTrue(json.load(urllib.request.urlopen(base + "/state"))["control_ok"])
+                self.assertEqual(post("/control", b'{"pin":"4711","paused":true}').status, 202)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    post("/state", b"{}")
+                self.assertEqual(cm.exception.code, 405)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+class TestDashServer(unittest.TestCase):
+    def test_serves_state_and_refuses_writes(self):
+        import tempfile, threading, urllib.error, urllib.request
+        import hs2_icbm_dash as dash
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "state.json"
+            srv = dash.http.server.ThreadingHTTPServer(("localhost", 0), dash.make_handler(str(path)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://localhost:{srv.server_address[1]}"
+            try:
+                r = json.load(urllib.request.urlopen(base + "/state"))
+                self.assertIsNone(r["state"])  # no file yet: page shows "no data", server does not crash
+                path.write_text(json.dumps({"t": 1.0}))
+                r = json.load(urllib.request.urlopen(base + "/state"))
+                self.assertEqual(r["state"], {"t": 1.0})
+                self.assertLess(r["age_s"], r["stale_s"])
+                self.assertIn(b"ICBM live", urllib.request.urlopen(base + "/").read())
+                self.assertFalse(r["control_ok"])  # no gate: the Features view is read-only
+                for method in ("POST", "PUT", "DELETE"):
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        urllib.request.urlopen(urllib.request.Request(base + "/state", data=b"{}", method=method))
+                    self.assertEqual(cm.exception.code, 405)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
