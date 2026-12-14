@@ -1660,6 +1660,13 @@ def extract_model_sense(m: Any, max_x_m: float = 100.0, horizon_s: float = 6.0) 
 #   * turning a feature ON (or resuming) is accepted only with cruise off or at a standstill; otherwise it is
 #     rejected and reported, never queued for later.
 #   * nothing is persisted: a daemon (re)start ignores the file and uses the boot flags.
+#
+# Dashcam lock (separate from the page): BluePilot's own "enable sunnypilot" switch (Settings -> Toggles,
+# param OpenpilotEnabledToggle) puts openpilot in dashcam mode, but it does not reach this daemon, which
+# transmits through the HS2 adapter and not through the panda. So the daemon reads the same param once a
+# second and, while it is off, sends nothing at all (same quiet path as Pause). A change of the switch is
+# applied only with cruise off or at a standstill; until then it is shown as waiting. An unreadable or
+# missing param counts as on, as it does for openpilot.
 
 # page name -> (DaemonConfig attribute, TargetDecision.source it produces, or None)
 RUNTIME_FEATURES: dict[str, tuple[str, str | None]] = {
@@ -1674,12 +1681,25 @@ RUNTIME_FEATURES: dict[str, tuple[str, str | None]] = {
     "dynamicGap": ("enable_dynamic_gap", None),
 }
 CONTROL_POLL_S = 1.0
+OP_ENABLED_PARAM = "OpenpilotEnabledToggle"
+
+
+def resolve_param_path(name_or_path: str) -> str | None:
+    """A param name -> its file, as openpilot's own Params reports it; a value with a "/" is used as a path."""
+    if not name_or_path:
+        return None
+    if "/" in name_or_path:
+        return name_or_path
+    from openpilot.common.params import Params  # device only; sys.path is set up by run_daemon
+    return str(Params().get_param_path(name_or_path))
 
 
 class RuntimeControl:
     def __init__(self, cfg: DaemonConfig, transport: "BoundedButtonTransport",
-                 gap_ctrl: "DynamicGapController | None" = None, path: str | None = None):
+                 gap_ctrl: "DynamicGapController | None" = None, path: str | None = None,
+                 op_param_path: str | None = None):
         self.cfg = cfg
+        self.op_param_path = op_param_path
         self.transport = transport
         self.gap_ctrl = gap_ctrl
         self.path = path
@@ -1693,6 +1713,9 @@ class RuntimeControl:
         self.errors = 0
         self._next_poll_t = -1e9
         self._last_reduction_src = ""
+        # Dashcam lock: what the switch says now, and whether the daemon is currently quiet because of it.
+        self.op_switch_on = self._read_op_switch(True)
+        self.dashcam = not self.op_switch_on
         # A request left over from before this start is history, not an instruction.
         req = self._read()
         if req is not None:
@@ -1706,12 +1729,18 @@ class RuntimeControl:
     def can_enable(snap: "VehicleSnapshot") -> bool:
         return (not snap.cruise_enabled) or snap.standstill
 
+    @property
+    def quiet(self) -> bool:
+        """True while nothing may be sent: paused from the page, or locked by the dashcam switch."""
+        return self.paused or self.dashcam
+
     def step(self, snap: "VehicleSnapshot") -> "ActionCommand":
-        """The transport step, or nothing at all while paused (the transport is reset on resume)."""
-        if self.paused:
+        """The transport step, or nothing at all while quiet (the transport is reset on leaving quiet)."""
+        if self.quiet:
             self.transport.events = []
             self.transport.last_decision = None
-            return ActionCommand(button=None, reason="paused", target_mph=snap.cluster_mph,
+            return ActionCommand(button=None, reason="dashcam" if self.dashcam else "paused",
+                                 target_mph=snap.cluster_mph,
                                  saved_mph=self.transport.v_cruise_saved_mph or snap.cluster_mph)
         cmd = self.transport.step(snap)
         self.observe(self.transport.last_decision)
@@ -1727,11 +1756,41 @@ class RuntimeControl:
         return {
             "enabled": bool(self.path),
             "paused": self.paused,
+            "dashcam": self.dashcam,
+            "dashcam_waiting": self.dashcam == self.op_switch_on,
             "seq": self.seq,
             "can_enable": self.can_enable(snap),
             "features": {k: {"on": eff[k], "boot": self.boot[k], "available": self.available[k]} for k in eff},
             "last": self.last,
         }
+
+    def _read_op_switch(self, default: bool) -> bool:
+        """BluePilot's "enable sunnypilot" param; missing file = on (openpilot's default), other errors keep
+        `default` (the last value read)."""
+        if not self.op_param_path:
+            return True
+        try:
+            with open(self.op_param_path, "rb") as fp:
+                raw = fp.read().strip()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return default
+        return raw != b"0"
+
+    def _poll_dashcam(self, snap: "VehicleSnapshot") -> list[dict[str, Any]]:
+        self.op_switch_on = self._read_op_switch(self.op_switch_on)
+        want_dashcam = not self.op_switch_on
+        if want_dashcam == self.dashcam or not self.can_enable(snap):
+            return []
+        self.dashcam = want_dashcam
+        # Start clean both ways: no hold, credit or saved speed carries across the lock.
+        self.transport.reset()
+        self.transport._clear_memory("dashcam")
+        if self.gap_ctrl is not None:
+            self.gap_ctrl.reset()
+        return [{"event": "dashcam", "on": self.dashcam, "cruise": snap.cruise_enabled,
+                 "standstill": snap.standstill, "v_mph": round(snap.v_ego_ms * MS_TO_MPH, 1)}]
 
     def _read(self) -> dict[str, Any] | None:
         if not self.path:
@@ -1745,18 +1804,25 @@ class RuntimeControl:
 
     # -- polling --------------------------------------------------------------------------------------
     def poll(self, snap: "VehicleSnapshot") -> list[dict[str, Any]]:
-        """Check the request file at most once a second; apply a new request. Never raises."""
-        if not self.path or snap.now < self._next_poll_t:
+        """Once a second: the dashcam switch, then the request file. Never raises."""
+        if snap.now < self._next_poll_t or not (self.path or self.op_param_path):
             return []
         self._next_poll_t = snap.now + CONTROL_POLL_S
+        out: list[dict[str, Any]] = []
+        try:
+            out = self._poll_dashcam(snap)
+        except Exception:  # noqa: BLE001 -- see above
+            self.errors += 1
+        if not self.path:
+            return out
         try:
             req = self._read()
             if req is None or int(req.get("seq", 0) or 0) <= self.seq:
-                return []
-            return self.apply(req, snap)
+                return out
+            return out + self.apply(req, snap)
         except Exception:  # noqa: BLE001 -- a malformed request must never stop control
             self.errors += 1
-            return []
+            return out
 
     def apply(self, req: dict[str, Any], snap: "VehicleSnapshot") -> list[dict[str, Any]]:
         seq = int(req.get("seq", 0) or 0)
@@ -1919,7 +1985,14 @@ def run_daemon(args: argparse.Namespace) -> int:
     sm = messaging.SubMaster(services)
     log_fp = open(args.log_jsonl, "a", encoding="utf-8") if args.log_jsonl else None
 
-    control = RuntimeControl(cfg, transport, gap_ctrl, getattr(args, "control", None))
+    try:
+        op_param_path = resolve_param_path(getattr(args, "op_enabled_param", "") or "")
+    except Exception as e:  # noqa: BLE001
+        op_param_path = None
+        print(f"[hs2-icbm] WARNING: dashcam lock unavailable, cannot locate the param: {e}", flush=True)
+    control = RuntimeControl(cfg, transport, gap_ctrl, getattr(args, "control", None), op_param_path)
+    if control.dashcam:
+        print("[hs2-icbm] dashcam lock: \"enable sunnypilot\" is off -- sending nothing", flush=True)
     live = LiveStateWriter(getattr(args, "live_state", None), getattr(args, "live_state_hz", 4.0))
     live_recent: collections.deque[dict[str, Any]] = collections.deque(maxlen=LIVE_STATE_RECENT)
     live_mode = "dry-run" if dry_run else "live-tx"
@@ -2014,8 +2087,11 @@ def run_daemon(args: argparse.Namespace) -> int:
             ctl_events = control.poll(snap)
             if ctl_events:
                 for ev in ctl_events:
-                    print(f"[HS2-ICBM] CONTROL seq={ev['seq']} accepted={ev['accepted']} rejected={ev['rejected']}",
-                          flush=True)
+                    if ev.get("event") == "dashcam":
+                        print(f"[HS2-ICBM] DASHCAM lock {'ON -- sending nothing' if ev['on'] else 'off'}", flush=True)
+                    else:
+                        print(f"[HS2-ICBM] CONTROL seq={ev.get('seq')} accepted={ev.get('accepted')} "
+                              f"rejected={ev.get('rejected')}", flush=True)
                 if log_fp:
                     for ev in ctl_events:
                         log_fp.write(json.dumps({"t": round(now - t_start, 3), **ev}) + "\n")
@@ -2043,7 +2119,7 @@ def run_daemon(args: argparse.Namespace) -> int:
                 or transport.pending_inc > 0
                 or now < transport.driver_yield_until
             )
-            gap_cmd = None if control.paused else gap_ctrl.step(snap, busy_with_speed=busy_speed)
+            gap_cmd = None if control.quiet else gap_ctrl.step(snap, busy_with_speed=busy_speed)
             if cmd.button is None and gap_cmd is not None:
                 cmd = gap_cmd
             tx_info = ""
@@ -2162,6 +2238,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Write a read-only live debug state JSON here (e.g. /dev/shm/hs2_icbm_state.json)")
     p.add_argument("--control", default=None,
                    help="Runtime feature-control request file written by hs2_icbm_dash.py (off when unset)")
+    p.add_argument("--op-enabled-param", default=OP_ENABLED_PARAM,
+                   help="BluePilot's \"enable sunnypilot\" param (name, or a file path); while it is 0 the daemon sends nothing "
+                        "(changes apply with cruise off or stopped). Empty string disables the lock.")
     p.add_argument("--live-state-hz", type=float, default=4.0, help="Live debug state write rate (default: 4)")
     p.add_argument("--no-mtsc", action="store_true", help="Disable BluePilot MTSC target")
     p.add_argument("--no-vtsc", action="store_true", help="Disable BluePilot VTSC target")

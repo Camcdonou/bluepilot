@@ -108,6 +108,8 @@ PAGE = r"""<!doctype html>
   #features { grid-template-rows:auto minmax(0,1fr) auto; }
   .pbtn { width:100%; appearance:none; border:2px solid #3a434f; background:var(--card); color:var(--fg);
           font:800 18px -apple-system,system-ui; padding:12px; border-radius:14px; }
+  #now.quiet { border-color:var(--bad); background:#3a1717; } #now.quiet #nowmain { color:#ffd0d0; }
+  .dcnote { color:var(--bad); font-weight:700; font-size:13px; text-align:center; }
   .pbtn.paused { background:#4a1d1d; border-color:var(--bad); color:#ffd0d0; }
   .pbtn:disabled { opacity:.6; }
   #ft-warn { color:var(--warn); font-weight:700; font-size:13px; text-align:center; min-height:0; }
@@ -263,6 +265,17 @@ function render(r) {
     $("nowmain").textContent = "no presses yet";
     $("nowsub").textContent = s.reason || "";
   }
+  // Quiet states win over the last press: the driver must see at a glance that ICBM is sending nothing.
+  const c = s.control;
+  if (c && (c.dashcam || c.paused)) {
+    $("now").className = "card quiet";
+    $("nowmain").textContent = c.dashcam ? "DASHCAM MODE · ICBM off" : "ICBM PAUSED";
+    $("nowsub").textContent = c.dashcam
+      ? (c.dashcam_waiting ? "switch is back on · resumes with cruise off or stopped" : "“enable sunnypilot” is off")
+      : "from the Features page";
+  } else if (c && c.dashcam_waiting) {
+    $("nowsub").textContent = "dashcam switch is off · ICBM stops with cruise off or stopped";
+  }
 
   // DETAIL
   $("recent").innerHTML = recent.map(p =>
@@ -396,7 +409,8 @@ function renderFeatures(s, controlOk) {
   $("ft-off").style.display = en ? "none" : "block";
   if (!en) return;
   const moving = (s.v_mph || 0) > 1;
-  $("ft-warn").textContent = moving ? "Moving: passenger only" : "";
+  $("ft-warn").innerHTML = c.dashcam ? '<span class="dcnote">Dashcam mode: ICBM is off (comma Settings → Toggles)</span>'
+    : moving ? "Moving: passenger only" : "";
   const pb = $("ft-pause");
   pb.className = "pbtn" + (c.paused ? " paused" : "");
   pb.textContent = c.paused ? "ICBM PAUSED · tap to resume" : "Pause ICBM";

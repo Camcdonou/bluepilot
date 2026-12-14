@@ -129,6 +129,18 @@ Host unit tests (no device needed):
 python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
 ```
 
+## Dashcam lock
+
+BluePilot's own **Settings → Toggles → "enable sunnypilot"** switch (param `OpenpilotEnabledToggle`)
+puts openpilot in dashcam mode, but it does not stop this daemon: the daemon transmits through the HS2
+adapter, not through the panda. So the daemon reads the same param once a second (`--op-enabled-param`,
+default the param name `OpenpilotEnabledToggle`, located through openpilot's own `Params`; a value with a
+`/` is used as a file path; empty string disables the lock). While it reads `0` the
+daemon sends nothing at all: no speed presses, no gap presses, no auto-resume, no saved-speed restore. A
+change of the switch takes effect only with cruise off or at a standstill; until then the phone page shows
+it as waiting. Entering or leaving the lock clears the daemon's hold, credits and saved-speed memory. A
+missing param counts as on, as it does for openpilot.
+
 ## Status of this copy
 
 - This branch carries batches **B1–B4**, none of them road-validated and none externally reviewed in this form:
@@ -143,8 +155,10 @@ python3 -m unittest tools/host/test_hs2_icbm_daemon.py -v
   - **Runs 11–12 fixes (hysteresis):** the recovery hold widened to 25 s, a 3 s wait before any `Set+`
     after the daemon's last `Set−`, and recovery capped at a closing lead's speed + 3 mph. On the truck
     since 2026-12-13 (md5 `888449a2…`; then `f7ed2e94…`, which adds the live debug feed and the anti-surge
-    fixes with anti-surge still off; since 2026-12-14 `127f4ab0…`, which adds PIN-gated runtime feature
-    switches for the phone page, `hs2_icbm_dash.py` `a73d5ceb…`), not yet driven. A replay of runs 11–12 through this code (96 %
+    fixes with anti-surge still off; then `127f4ab0…`, which adds PIN-gated runtime feature switches for
+    the phone page; since 2026-12-14 `a59ae3d4…` with the dashcam lock, `hs2_icbm_dash.py` `41a1d9c3…`),
+    not yet driven. The lock was checked on the truck while parked: switch off → "DASHCAM lock ON" within
+    a second, switch back on → lock off. A replay of runs 11–12 through this code (96 %
     of the real presses reproduced) gave 0 reversals vs 9 under the run-10 rules.
 - One drive on B1–B4 (daemon md5 `c8ec0e2e…`, B4 on, 2026-12-13): 3/3 restores, the `Res` premise held, no
   pedal after any suppressed far lead; 4 fast reversals in one lead-following stretch, which the run-10 fixes

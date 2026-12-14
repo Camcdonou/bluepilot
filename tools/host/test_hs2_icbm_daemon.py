@@ -1548,11 +1548,12 @@ class TestModelSense(unittest.TestCase):
 class ToyDrive:
     """Closed loop for control tests: the cluster follows each daemon press 0.15 s later."""
 
-    def __init__(self, cfg: "d.DaemonConfig", cluster: int = 45, path: str | None = None):
+    def __init__(self, cfg: "d.DaemonConfig", cluster: int = 45, path: str | None = None,
+                 op_param: str | None = None):
         self.cfg = cfg
         self.tp = d.BoundedButtonTransport(cfg)
         self.gap = d.DynamicGapController(cfg)
-        self.rc = d.RuntimeControl(cfg, self.tp, self.gap, path)
+        self.rc = d.RuntimeControl(cfg, self.tp, self.gap, path, op_param)
         self.cluster, self.t, self.acks, self.presses = cluster, 10.0, [], []
 
     def tick(self, v_mph: float = 45.0, **kw):
@@ -1763,6 +1764,101 @@ class TestDashControl(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestDashcamLock(unittest.TestCase):
+    """BluePilot's "enable sunnypilot" switch off = the daemon sends nothing; changes apply only when parked."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.param = pathlib.Path(self._tmp.name) / "OpenpilotEnabledToggle"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def switch(self, on: bool):
+        self.param.write_bytes(b"1" if on else b"0")
+
+    def drive(self, on: bool = True) -> "ToyDrive":
+        self.switch(on)
+        return ToyDrive(d.DaemonConfig(enable_lead_prebrake=True, enable_auto_resume=True,
+                                       enable_saved_restore=True), op_param=str(self.param))
+
+    def test_switch_off_at_start_sends_nothing_however_close_the_lead(self):
+        drv = self.drive(on=False)
+        self.assertTrue(drv.rc.dashcam and drv.rc.quiet)
+        snap = drv.follow_closing_lead(15.0)
+        self.assertEqual(drv.presses, [])
+        self.assertEqual(drv.rc.step(snap).reason, "dashcam")
+        stopped, cmd = drv.tick(v_mph=0.0, standstill=True, lead_status=True, lead_d_rel_m=60.0)
+        self.assertIsNone(cmd.button, "no auto-resume either")
+
+    def test_same_drive_with_the_switch_on_does_press(self):
+        drv = self.drive(on=True)
+        self.assertFalse(drv.rc.dashcam)
+        drv.follow_closing_lead(15.0)
+        self.assertGreater(len(drv.presses), 0, "the scenario above is one that would press")
+
+    def test_switching_off_while_cruising_waits_for_cruise_off_then_stays_quiet(self):
+        drv = self.drive(on=True)
+        drv.tick()
+        self.switch(False)
+        for _ in range(40):
+            snap, _ = drv.tick()
+        self.assertFalse(drv.rc.dashcam, "no change while moving with cruise on")
+        self.assertTrue(drv.rc.state(snap)["dashcam_waiting"])
+        for _ in range(30):
+            drv.tick(cruise_enabled=False)
+        self.assertTrue(drv.rc.dashcam)
+        n = len(drv.presses)
+        drv.follow_closing_lead(15.0)
+        self.assertEqual(drv.presses[n:], [])
+
+    def test_switching_back_on_resumes_only_when_parked(self):
+        drv = self.drive(on=False)
+        drv.tick()
+        self.switch(True)
+        for _ in range(40):
+            drv.tick()
+        self.assertTrue(drv.rc.dashcam, "still quiet while moving with cruise on")
+        for _ in range(30):
+            drv.tick(v_mph=0.0, standstill=True)
+        self.assertFalse(drv.rc.dashcam)
+        drv.follow_closing_lead(15.0)
+        self.assertGreater(len(drv.presses), 0)
+
+    def test_entering_the_lock_drops_saved_speed_and_memory(self):
+        drv = self.drive(on=True)
+        drv.follow_closing_lead(3.0)
+        drv.tp._mem_mph = 45
+        self.switch(False)
+        for _ in range(30):
+            drv.tick(cruise_enabled=False)
+        self.assertTrue(drv.rc.dashcam)
+        self.assertIsNone(drv.tp._mem_mph)
+        self.assertIsNone(drv.tp.hold_target_mph)
+
+    def test_param_reading(self):
+        rc = d.RuntimeControl(d.DaemonConfig(), d.BoundedButtonTransport(d.DaemonConfig()), None, None,
+                              str(self.param))
+        self.assertTrue(rc._read_op_switch(False), "missing param = on, as openpilot treats it")
+        self.param.write_bytes(b"0\n")
+        self.assertFalse(rc._read_op_switch(True))
+        self.param.write_bytes(b"1")
+        self.assertTrue(rc._read_op_switch(False))
+        none = d.RuntimeControl(d.DaemonConfig(), d.BoundedButtonTransport(d.DaemonConfig()))
+        self.assertFalse(none.dashcam, "no param path (host replay) = never locked")
+
+    def test_daemon_reads_the_installed_param_by_default(self):
+        a = d.build_arg_parser().parse_args([])
+        self.assertEqual(a.op_enabled_param, "OpenpilotEnabledToggle")
+        self.assertEqual(d.resolve_param_path(str(self.param)), str(self.param), "a path is used as given")
+        self.assertIsNone(d.resolve_param_path(""), "empty disables the lock")
+
+    def test_page_shows_dashcam_mode(self):
+        import hs2_icbm_dash as dash
+        self.assertIn("DASHCAM MODE", dash.PAGE)
 
 
 class TestDashServer(unittest.TestCase):
