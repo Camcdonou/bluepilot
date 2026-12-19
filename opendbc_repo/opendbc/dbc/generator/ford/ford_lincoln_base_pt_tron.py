@@ -14,6 +14,16 @@ TRON_ADDRS = {
 }
 
 
+# TRON alpha longitudinal: openpilot's lead request to the safety mode on bus 3 (never sent). 0x540 is unused on the
+# truck and in the Ford DBCs; the radar's own scaling (FORD_CADS_64 CAN_DET_*), bytes 6-7 zero
+LEAD_REQUEST = '''BO_ 1344 Lead_Request: 8 XXX
+ SG_ Lead_Range : 5|14@0+ (0.015625,0) [0|255.984375] "m" XXX
+ SG_ Lead_RangeRate : 21|14@0+ (0.015625,-128) [-128|127.984375] "m/s" XXX
+ SG_ Lead_Azimuth : 37|14@0+ (0.0003834,-3.1416) [-3.1416|3.13964] "rad" XXX
+
+'''
+
+
 def generate():
   src = 'ford_lincoln_base_pt.dbc'
   parts = [f'CM_ "Generated from {src}";\n\n']
@@ -21,6 +31,8 @@ def generate():
   wrote_addrs = set()
   with open(os.path.join(DBC_PATH, src), encoding='utf-8') as in_f:
     for line in in_f.readlines():
+      if line.startswith('BO_TX_BU_ ') and LEAD_REQUEST not in parts:
+        parts.append(LEAD_REQUEST)
       if line.startswith('BO_ '):
         sl = line.split(' ')
         addr = int(sl[1])
@@ -31,6 +43,7 @@ def generate():
           wrote_addrs.add(addr)
       parts.append(line)
 
+  assert LEAD_REQUEST in parts, f"No BO_TX_BU_ in {src} to place Lead_Request before"
   missing_addrs = TRON_ADDRS - wrote_addrs
   assert len(missing_addrs) == 0, f"Missing addrs from {src}: {missing_addrs}"
 

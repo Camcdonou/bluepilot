@@ -1,10 +1,12 @@
 import numpy as np
 from opendbc.car import Bus, get_safety_config, structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.carcontroller import CarController
 from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.fordcan import CanBus
+from opendbc.car.ford.lead import BIRTH_SPEED, lead_holds
 from opendbc.car.ford.radar_interface import RadarInterface
 from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
@@ -113,5 +115,15 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
-    apply_ford_ext_params_sp(ret)  # BluePilot (bp-full): every Ford ICBM-available
+    apply_ford_ext_params_sp(stock_cp, ret)  # BluePilot (bp-full): ICBM on non-TRON Fords
     return ret
+
+  def update(self, can_packets: list[tuple[int, list[CanData]]]) -> tuple[structs.CarState, structs.CarStateSP]:
+    assert isinstance(self.CC, CarController) and isinstance(self.CS, CarState)
+    ret, ret_sp = super().update(can_packets)
+    ret.longitudinalLost = self.CC.lost_lead_cancel
+    # TRON alpha longitudinal: openpilot engages below BIRTH_SPEED only with a kept lead no farther than its following gap
+    if self.CP.openpilotLongitudinalControl and self.CP.flags & FordFlags.TRON and ret.vEgo < BIRTH_SPEED and \
+       not lead_holds(self.CC.lead, ret.vEgo, self.CS.acc_gap):
+      ret.carNotReady = True
+    return ret, ret_sp

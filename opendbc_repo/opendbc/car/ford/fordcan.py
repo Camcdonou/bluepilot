@@ -17,6 +17,11 @@ class CanBus(CanBusBase):
   def camera(self) -> int:
     return self.offset + 2
 
+  @property
+  def lead_request(self) -> int:
+    # TRON alpha longitudinal: the panda's safety mode reads this bus and never sends it on CAN
+    return self.offset + 3
+
 
 def create_lka_msg(packer, CAN: CanBus):
   """
@@ -320,6 +325,35 @@ def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume
     "TjaButtnOnOffPress": 1 if tja_toggle else 0,   # LCA/TJA toggle button
   })
   return packer.make_can_msg("Steering_Data_FD1", bus, values)
+
+
+# ---- plain-English guide ----
+# Build a Personality_Data_FD1 (0x3E0) menu request on the camera bus (bus 2) for feature 0x81F (adaptive cruise
+# enable): mode=0 asks the camera to cancel ACC cleanly, then mode=1 (Adaptive) or mode=2 (Intelligent ACC)
+# restores the driver's chosen mode once PCM drops out of cruise.
+# ---------------------------------
+def create_acc_mode_msg(packer, CAN: CanBus, mode: int, pers_index: int):
+  values = {
+    "MsgCntrFeatNoRq": 0x81F,        # feature ID: adaptive cruise mode switch in IPMA settings manager
+    "MsgCntrFeatConfigRq": mode,     # 0=off (triggers AccCancl_B_Rq), 1=Adaptive, 2=Intelligent ACC
+    "MsgCntrDsplyOp_D_Rq": 2,        # 2=set configuration value
+    "MsgCntrPersIndex_D_Rq": pers_index,  # active driver profile index (0..7)
+  }
+  return packer.make_can_msg("Personality_Data_FD1", CAN.camera, values)
+
+
+# ---- plain-English guide ----
+# Pack openpilot's synthetic radar lead (Lead_Request, 0x540) onto virtual bus 3 at 100 Hz. The panda safety layer
+# caches this target and injects it into an empty slot of the front radar's next 0x130/0x131 frame on bus 1, never
+# transmitting 0x540 onto any physical CAN bus.
+# ---------------------------------
+def create_lead_request_msg(packer, CAN: CanBus, lead, azimuth: float = 0.0):
+  values = {
+    "Lead_Range": lead.range,            # target range from front radar (m)
+    "Lead_RangeRate": lead.range_rate,   # target range rate relative to ego (m/s, negative = closing)
+    "Lead_Azimuth": azimuth,             # target bearing in radar coordinates (rad)
+  }
+  return packer.make_can_msg("Lead_Request", CAN.lead_request, values)
 
 
 FORD_CHECKSUM_FIELDS = {

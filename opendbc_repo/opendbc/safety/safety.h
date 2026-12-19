@@ -292,6 +292,29 @@ int safety_fwd_hook(int bus_num, int addr) {
   return blocked ? -1 : destination_bus;
 }
 
+// Call after safety_rx_hook, with the same received frame. Returns true to send reply at once on msg's bus.
+// reply is msg with its data changed, written whatever is returned.
+bool safety_reply_hook(const CANPacket_t *msg, CANPacket_t *reply) {
+  uint32_t len = GET_LEN(msg);
+  for (uint32_t i = 0U; i < len; i++) {
+    reply->data[i] = msg->data[i];
+  }
+  bool send_reply = false;
+  // a reply is a send: none with a relay malfunction, as in safety_tx_hook
+  if (!relay_malfunction && (current_hooks->reply != NULL)) {
+    send_reply = current_hooks->reply(msg, reply->data);
+  }
+  reply->fd = msg->fd;
+  reply->bus = msg->bus;
+  reply->data_len_code = msg->data_len_code;
+  reply->rejected = 0U;
+  reply->returned = 0U;
+  reply->extended = msg->extended;
+  reply->addr = msg->addr;
+  reply->checksum = 0U;
+  return send_reply;
+}
+
 // Given a CRC-8 poly, generate a static lookup table to use with a fast CRC-8
 // algorithm. Called at init time for safety modes using CRC-8.
 void gen_crc_lookup_table_8(uint8_t poly, uint8_t crc_lut[]) {

@@ -19,10 +19,10 @@ FORD_SAFETY_BP_STOCK_LONG = 0x8000
 
 
 def apply_ford_ext_params(ret: structs.CarParams, alpha_long: bool, fingerprint) -> None:
-  # TRON test branch: ACC stays stock on TRON platforms (ACCDATA is 16 bytes + SecOC)
-  tron = bool(ret.flags & FordFlags.TRON)
-  ret.alphaLongitudinalAvailable = not tron
-  ret.openpilotLongitudinalControl = bool(alpha_long) and not tron
+  # Every Ford gets the alpha longitudinal toggle: on TRON platforms, openpilot controls speed through a synthetic
+  # radar lead while Pre-Collision Assist is switched off
+  ret.alphaLongitudinalAvailable = True
+  ret.openpilotLongitudinalControl = bool(alpha_long)
 
   safety = ret.safetyConfigs[-1]
   if ret.openpilotLongitudinalControl:
@@ -41,6 +41,8 @@ def apply_ford_ext_params(ret: structs.CarParams, alpha_long: bool, fingerprint)
     ret.flags |= FORD_FLAG_BP_HEV_BATTERY_DATA
 
 
-def apply_ford_ext_params_sp(ret: structs.CarParamsSP) -> None:
+def apply_ford_ext_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP) -> None:
   """Called at the end of CarInterface._get_params_sp() in opendbc/car/ford/interface.py."""
-  ret.intelligentCruiseButtonManagementAvailable = True  # ICBM: sunnypilot/car/ford/bluepilot/icbm.py
+  # ICBM: sunnypilot/car/ford/bluepilot/icbm.py. Not on TRON platforms (0x083 set-speed buttons sit on HS2 on
+  # Maverick/Mach-E/Mustang/Bronco Sport and do not reach PCM from the Q4 camera harness).
+  ret.intelligentCruiseButtonManagementAvailable = not (stock_cp.flags & FordFlags.TRON)

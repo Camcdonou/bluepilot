@@ -171,3 +171,114 @@ class TestFordFW(unittest.TestCase):
     live_fw[(0x760, None)] = {b"M1MC-2D053-XX\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"}
     candidates = FW_QUERY_CONFIG.match_fw_to_car_fuzzy(live_fw, '', {expected_fingerprint: offline_fw})
     assert len(candidates) == 0, "Should not match new model year hint"
+
+
+class TestFordTronLongitudinal(unittest.TestCase):
+  def _make_ci(self, car, alpha_long: bool = True):
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.ford.interface import CarInterface
+    fp = gen_empty_fingerprint()
+    fp[0][0x5A] = 8
+    fp[2][0x3D6] = 16
+    CP = CarInterface.get_params(car, fp, [], alpha_long, False, False)
+    CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long, False, False)
+    return CarInterface(CP, CP_SP)
+
+  def test_gtw_set_speed_azimuth_and_cancel(self):
+    from opendbc.can import CANPacker, CANParser
+    from opendbc.car import Bus, structs
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.ford.values import DBC, FordSafetyFlags
+
+    for car, expected_sign in ((CAR.FORD_F_150_MK14_5, 1), (CAR.FORD_MAVERICK_MK1_5, -1), (CAR.FORD_TRANSIT_MK4_5, 0)):
+      with self.subTest(car=car):
+        CI = self._make_ci(car, alpha_long=True)
+        self.assertTrue(CI.CP.alphaLongitudinalAvailable)
+        self.assertTrue(CI.CP.openpilotLongitudinalControl)
+        self.assertTrue(bool(CI.CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LONG_CONTROL))
+
+        dbc = DBC[car][Bus.pt]
+        packer = CANPacker(dbc)
+        lead_parser = CANParser(dbc, [("Lead_Request", 0)], 3)
+
+        # 10 frames of 0x202 with corrupted legacy counter/checksum (SecOC payload) must keep CAN valid
+        for i in range(10):
+          a202, d202, b202 = packer.make_can_msg("EngVehicleSpThrottle2", 0, {"Veh_V_RqCcSet": 71.5, "Veh_V_ActlEng": 36.0})
+          raw = bytearray(d202)
+          raw[1] ^= 0xFF
+          raw[2] &= 0x87
+          frames = [
+            CanData(a202, bytes(raw), b202),
+            CanData(*packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 36.0})),
+            CanData(*packer.make_can_msg("Yaw_Data_FD1", 0, {"VehYaw_W_Actl": 0.15})),
+            CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
+            CanData(*packer.make_can_msg("PowertrainData_9", 0, {"GrossTrainWeight_M_Est": 25400})),
+            CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+            CanData(*packer.make_can_msg("ACCDATA", 2, {"AccPrpl_A_Pred": -0.5})),
+          ]
+          CS_out, _ = CI.update([(i * 10_000_000, frames)])
+        self.assertEqual(CI.can_parsers[Bus.pt].message_states[0x202].counter_fail, 0)
+        self.assertTrue(CI.CS.gtw_unavailable)
+        self.assertAlmostEqual(CI.CS.acc_set_speed, 71.5 / 3.6, delta=0.15)
+        self.assertFalse(CS_out.carNotReady)
+
+        CC = structs.CarControl(enabled=True, longActive=True, actuators=structs.CarControl.Actuators(accel=-0.5))
+        _, sends = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 100_000_000)
+        lead_msgs = [m for m in sends if m[0] == 0x540 and m[2] == 3]
+        self.assertEqual(len(lead_msgs), 1)
+        # TRON alpha long must never send ACCDATA (0x186)
+        self.assertEqual([m for m in sends if m[0] == 0x186], [])
+        lead_parser.update([(100_000_000, [tuple(lead_msgs[0])])])
+        az = lead_parser.vl["Lead_Request"]["Lead_Azimuth"]
+        if expected_sign > 0:
+          self.assertGreater(az, 0.05)
+        elif expected_sign < 0:
+          self.assertLess(az, -0.05)
+        else:
+          self.assertAlmostEqual(az, 0.0, delta=1e-3)
+
+        # PCA turned on while longActive triggers lost_lead_cancel -> 0x3E0 0x81F=0 and CS.longitudinalLost
+        frames_pca_on = [
+          CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
+          CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 1, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+        ]
+        CI.update([(110_000_000, frames_pca_on)])
+        _, sends = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 110_000_000)
+        self.assertTrue(CI.CC.lost_lead_cancel)
+        acc_mode_msgs = [m for m in sends if m[0] == 0x3E0 and m[2] == 2]
+        self.assertEqual(len(acc_mode_msgs), 1)
+        self.assertEqual(acc_mode_msgs[0][1][:4], b"\x08\x1f\x00\x00")
+        CS_out2, _ = CI.update([(120_000_000, frames_pca_on)])
+        self.assertTrue(CS_out2.longitudinalLost)
+        self.assertTrue(CS_out2.carNotReady)
+
+  def test_tron_ford_accel_composite(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import Bus
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.ford.values import DBC
+
+    CI = self._make_ci(CAR.FORD_MAVERICK_MK1_5, alpha_long=True)
+    packer = CANPacker(DBC[CAR.FORD_MAVERICK_MK1_5][Bus.pt])
+
+    # ABS braking active (AccBrkDecel_B_Rq=1): use AccBrkTot_A_Rq even if AccPrpl_A_Pred spikes pre-jerk-limiter
+    frames_brk = [CanData(*packer.make_can_msg("ACCDATA", 2, {
+      "AccBrkDecel_B_Rq": 1, "AccBrkTot_A_Rq": -1.17, "AccPrpl_A_Pred": 2.15, "AccPrpl_A_Rq": -5.0,
+    }))]
+    for i in range(2):  # first update registers ACCDATA lazily on Bus.cam parser
+      CI.update([((i + 1) * 10_000_000, frames_brk)])
+    self.assertAlmostEqual(CI.CS.ford_accel, -1.17, delta=0.02)
+
+    # Propulsion active (AccBrkDecel_B_Rq=0, AccPrpl_A_Rq > -4.9): min(AccPrpl_A_Pred, AccPrpl_A_Rq) strips F-150 +1.0 offset
+    frames_prpl_f150 = [CanData(*packer.make_can_msg("ACCDATA", 2, {
+      "AccBrkDecel_B_Rq": 0, "AccBrkTot_A_Rq": 0.1, "AccPrpl_A_Pred": 0.2, "AccPrpl_A_Rq": 1.2,
+    }))]
+    CI.update([(30_000_000, frames_prpl_f150)])
+    self.assertAlmostEqual(CI.CS.ford_accel, 0.2, delta=0.02)
+
+    # Transition frame (AccBrkDecel_B_Rq=0, AccPrpl_A_Rq=-5.0): min(AccPrpl_A_Pred, AccBrkTot_A_Rq)
+    frames_trans = [CanData(*packer.make_can_msg("ACCDATA", 2, {
+      "AccBrkDecel_B_Rq": 0, "AccBrkTot_A_Rq": 0.75, "AccPrpl_A_Pred": 0.0, "AccPrpl_A_Rq": -5.0,
+    }))]
+    CI.update([(40_000_000, frames_trans)])
+    self.assertAlmostEqual(CI.CS.ford_accel, 0.0, delta=0.02)

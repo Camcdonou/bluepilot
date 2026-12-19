@@ -12,15 +12,52 @@
 #define FORD_SteeringPinion_Data   0x7EU    // RX from PSCM, optional angle_meas source (STEER_ANGLE_CURVATURE)
 #define FORD_Steering_Data_FD1     0x083U   // TX by OP, various driver switches and LKAS/CC buttons
 #define FORD_ACCDATA               0x186U   // TX by OP, ACC controls
+#define FORD_ACCDATA_2             0x187U   // RX from the camera (bus 2), CMBB (AEB) brake requests
 #define FORD_ACCDATA_3             0x18AU   // TX by OP, ACC/TJA user interface
 #define FORD_Lane_Assist_Data1     0x3CAU   // TX by OP, Lane Keep Assist
 #define FORD_LateralMotionControl  0x3D3U   // TX by OP, Lateral Control message
 #define FORD_LateralMotionControl2 0x3D6U   // TX by OP, alternate Lateral Control message
 #define FORD_IPMA_Data             0x3D8U   // TX by OP, IPMA and LKAS user interface
+#define FORD_Personality_Data_FD1  0x3E0U   // TX by OP on bus 2, menu request: adaptive cruise off to cancel, then back on
+#define FORD_Lead_Request          0x540U   // TX by OP on bus 3 (never sent on CAN): synthetic lead for TRON alpha long
+#define FORD_MRR_Detection_017     0x130U   // RX from front radar (bus 1), first 64-byte frame for synthetic lead reply
+#define FORD_MRR_Detection_021     0x134U   // RX from front radar (bus 1), last 64-byte fallback frame (0x130..0x134)
 
 // CAN bus numbers.
-#define FORD_MAIN_BUS 0U
-#define FORD_CAM_BUS  2U
+#define FORD_MAIN_BUS  0U
+#define FORD_RADAR_BUS 1U
+#define FORD_CAM_BUS   2U
+
+// TRON alpha longitudinal: the synthetic lead goes in the last of the six 9-byte detections of 0x130..0x134.
+// A detection's bytes: 0 valid (bit 0) and amplitude + 64 (bits 1-7); 1-2 range rate << 2 and two flags;
+// 3-4 range << 2 and azimuth confidence; 5-6 azimuth << 2, host clutter and non-driving target flags;
+// 7 super resolution and unnamed bits; 8 an unnamed flag (bit 0) and unused bits
+#define FORD_LEAD_SLOT 45U
+// Synthetic lead bounds in radar wire steps: range 3.5..120 m (0.015625 m/step), range rate -2.5..+5 m/s
+// (0.015625 m/s/step, offset -128), azimuth within +/-0.35 rad of straight ahead (0.0003834 rad/step, offset -3.1416).
+// TRON hybrid: the lead is only for empty-road low-speed stops, so it never comes closer than 3.5 m, never closes
+// faster than 2.5 m/s and is refused above FORD_LEAD_MAX_SPEED
+#define FORD_LEAD_MIN_RANGE 224           // 3.5 m
+#define FORD_LEAD_MAX_RANGE 7680
+#define FORD_LEAD_MIN_RANGE_RATE 8032     // -2.5 m/s
+#define FORD_LEAD_MAX_RANGE_RATE 8512
+#define FORD_LEAD_STILL_RANGE_RATE 8192U  // 0 m/s range rate (parked lead)
+#define FORD_LEAD_MIN_AZIMUTH 7282
+#define FORD_LEAD_MAX_AZIMUTH 9106
+#define FORD_LEAD_MAX_SPEED 10.5          // m/s (23.5 mph): above this no synthetic lead is replied
+#define FORD_LEAD_AMPLITUDE 70U  // 6 dBsm amplitude (70 - 64)
+
+static bool ford_tron_longitudinal = false;  // TRON alpha longitudinal safety variant active
+static bool ford_lead_valid = false;         // last Lead_Request (0x540) passed bounds check
+static uint32_t ford_lead_range = 0U;        // synthetic lead range (wire steps, 0.015625 m)
+static uint32_t ford_lead_range_rate = 0U;   // synthetic lead range rate (wire steps, 0.015625 m/s, offset -128)
+static uint32_t ford_lead_azimuth = 0U;      // synthetic lead azimuth (wire steps, 0.0003834 rad, offset -3.1416)
+static uint32_t ford_lead_ts = 0U;           // timestamp of last Lead_Request (us)
+static bool ford_pca_off = false;            // Pre-Collision Assist switched off (FcwMemStat_B_Actl == 0 in 0x18A)
+static uint32_t ford_pca_ts = 0U;            // timestamp of last ACCDATA_3 (0x18A) on bus 2 (us)
+static bool ford_lead_fallback = false;      // 0x130..0x133 last slot occupied this cycle, so next frame up to 0x134 may carry the lead
+static bool ford_acc_off_sent = false;       // TRON camera ACC cancel (0x3E0 0x81F=0) sent; restore allowed once cruise drops
+static bool ford_cmbb_latched = false;       // FCW / CMBB (AEB) activity seen: synthetic lead refused until safety mode init
 
 static uint8_t ford_get_counter(const CANPacket_t *msg) {
   uint8_t cnt = 0;
@@ -157,6 +194,9 @@ static void ford_rx_hook(const CANPacket_t *msg) {
     // Signal: CcStat_D_Actl
     unsigned int cruise_state = msg->data[1] & 0x07U;
     bool cruise_engaged = (cruise_state == 4U) || (cruise_state == 5U);
+    if (cruise_engaged && !cruise_engaged_prev) {  // new engagement edge: clear any prior 0x3E0 restore permission
+      ford_acc_off_sent = false;
+    }
     pcm_cruise_check(cruise_engaged);
     acc_main_on = (cruise_state == 3U) || cruise_engaged;
   }
@@ -164,6 +204,106 @@ static void ford_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, FORD_Steering_Data_FD1, FORD_MAIN_BUS)) {
     mads_button_press = GET_BIT(msg, 40U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
   }
+
+  // TRON alpha longitudinal: Pre-Collision Assist state gates synthetic lead replies (0x18A, bus 2, 16 bytes)
+  if (msg_matches(msg, FORD_ACCDATA_3, FORD_CAM_BUS, 16U)) {
+    // Signal: FcwMemStat_B_Actl (0 is off)
+    ford_pca_off = !GET_BIT(msg, 13U);
+    ford_pca_ts = microsecond_timer_get();
+    // TRON hybrid guard: a Forward Collision Warning output (FcwVisblWarn_B_Rq) or a CMBB post-event flag
+    // (CmbbPostEvnt_B_Dsply) extinguishes the synthetic lead until the safety mode initialises again
+    if (GET_BIT(msg, 47U) || GET_BIT(msg, 15U)) {
+      ford_cmbb_latched = true;
+    }
+  }
+
+  // TRON hybrid guard: a CMBB (AEB) brake or precharge request on ACCDATA_2 (0x187, bus 2, 16 bytes) latches
+  // the synthetic lead off until the safety mode initialises again
+  if (msg_matches(msg, FORD_ACCDATA_2, FORD_CAM_BUS, 16U)) {
+    // Signals: CmbbBrkDecel_B_Rq (15), CmbbBrkPrchg_D_Rq (55..54)
+    if (GET_BIT(msg, 15U) || GET_BIT(msg, 55U) || GET_BIT(msg, 54U)) {
+      ford_cmbb_latched = true;
+    }
+  }
+}
+
+// Check synthetic lead bounds in radar wire steps when stored from 0x540 and again before writing a radar reply
+static bool ford_lead_in_bounds(uint32_t range, uint32_t range_rate, uint32_t azimuth) {
+  const bool range_violation = safety_max_limit_check((int)range, FORD_LEAD_MAX_RANGE, FORD_LEAD_MIN_RANGE);
+  const bool range_rate_violation = safety_max_limit_check((int)range_rate, FORD_LEAD_MAX_RANGE_RATE, FORD_LEAD_MIN_RANGE_RATE);
+  const bool azimuth_violation = safety_max_limit_check((int)azimuth, FORD_LEAD_MAX_AZIMUTH, FORD_LEAD_MIN_AZIMUTH);
+  return !range_violation && !range_rate_violation && !azimuth_violation;
+}
+
+static void ford_put_be16(uint8_t *data, uint32_t start, uint32_t value) {
+  data[start] = (uint8_t)(value >> 8);
+  data[start + 1U] = (uint8_t)(value & 0xFFU);
+}
+
+// TRON alpha longitudinal: reply to the front radar's 0x130 (or fallback 0x131..0x134) on bus 1 with the synthetic lead
+// placed in the last detection slot (bytes 45..53), only when the slot is empty, PCA is off, and the request is fresh
+static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
+  const uint32_t FORD_LEAD_REQUEST_TIMEOUT = 100000U;  // us (100 ms)
+  const uint32_t FORD_PCA_TIMEOUT = 250000U;           // us (250 ms; 0x18A arrives every ~43 ms, gaps up to 200 ms)
+  const uint32_t now_us = microsecond_timer_get();
+
+  if (safety_get_ts_elapsed(now_us, ford_lead_ts) > FORD_LEAD_REQUEST_TIMEOUT) {
+    ford_lead_valid = false;
+  }
+  if (safety_get_ts_elapsed(now_us, ford_pca_ts) > FORD_PCA_TIMEOUT) {
+    ford_pca_off = false;
+  }
+
+  // Signal: CAN_DET_VALID_LEVEL of the last detection slot (bit 0); guard length before reading byte 45
+  const bool slot_empty = (GET_LEN(msg) > FORD_LEAD_SLOT) && ((msg->data[FORD_LEAD_SLOT] & 0x1U) == 0U);
+
+  // Put the synthetic lead in the first frame of 0x130..0x134 on bus 1 whose last slot is empty, never more than once per cycle
+  const bool in_radar_range = (msg->bus == FORD_RADAR_BUS) && (GET_LEN(msg) == 64U) &&
+                              (msg->addr >= FORD_MRR_Detection_017) && (msg->addr <= FORD_MRR_Detection_021);
+  const bool frame_017 = in_radar_range && (msg->addr == FORD_MRR_Detection_017);
+  const bool radar_frame = frame_017 || (in_radar_range && ford_lead_fallback);
+  if (frame_017) {
+    ford_lead_fallback = !slot_empty;
+  } else if (in_radar_range && ford_lead_fallback) {
+    ford_lead_fallback = !slot_empty && (msg->addr < FORD_MRR_Detection_021);
+  } else {
+    // non-fallback frames leave the cycle fallback state unchanged
+  }
+
+  bool send_reply = false;
+  // Without controls_allowed, allow only a non-closing (parked) lead; with controls_allowed, keep replying while gas is
+  // pressed (the driver's gas pedal overrides stock ACC)
+  const bool parked = ford_lead_range_rate >= FORD_LEAD_STILL_RANGE_RATE;
+  // TRON hybrid: no synthetic lead above FORD_LEAD_MAX_SPEED, nor after any FCW / CMBB (AEB) activity
+  const bool speed_ok = vehicle_speed.max <= (int)(FORD_LEAD_MAX_SPEED * VEHICLE_SPEED_FACTOR);
+  const bool lead_allowed = (controls_allowed || parked) && ford_tron_longitudinal && ford_pca_off &&
+                            ford_lead_valid && slot_empty && speed_ok && !ford_cmbb_latched &&
+                            ford_lead_in_bounds(ford_lead_range, ford_lead_range_rate, ford_lead_azimuth);
+  if (radar_frame && lead_allowed) {
+    send_reply = true;
+    data[FORD_LEAD_SLOT] = (uint8_t)((FORD_LEAD_AMPLITUDE << 1) | 1U);     // valid flag + 6 dBsm amplitude
+    ford_put_be16(data, FORD_LEAD_SLOT + 1U, ford_lead_range_rate << 2);   // range rate + two flags cleared
+    ford_put_be16(data, FORD_LEAD_SLOT + 3U, ford_lead_range << 2);        // range + best azimuth confidence (0)
+    ford_put_be16(data, FORD_LEAD_SLOT + 5U, ford_lead_azimuth << 2);      // azimuth + clutter/nd-target flags cleared
+    data[FORD_LEAD_SLOT + 7U] = 0U;
+    data[FORD_LEAD_SLOT + 8U] &= 0xFEU;
+  }
+  return send_reply;
+}
+
+// TRON camera-side ACC cancel: allow Personality_Data_FD1 (0x3E0, bus 2) feature 0x81F off (0) only while cruise is
+// engaged, then restore (1=Adaptive, 2=IACC) only after off was sent and cruise dropped, until next engagement.
+// Bytes 0-3 big-endian 0x081F0000/01/02 read little-endian as 0x00001F08/0x01001F08/0x02001F08; byte 4 op=2, bytes 5-7 zero
+static bool ford_acc_mode_tx(const CANPacket_t *msg) {
+  const uint32_t req = GET_BYTES_LE(msg, 0, 4);  // feature ID (bytes 0-1) and config value (bytes 2-3)
+  const bool header_ok = ((msg->data[4] & 0x1FU) == 0x08U) && (GET_BYTES_LE(msg, 5, 3) == 0U);  // op=2 (set), unused bits/bytes zero
+  const bool acc_off = header_ok && (req == 0x00001F08U) && cruise_engaged_prev;  // cancel allowed only while cruise engaged
+  const bool acc_on = header_ok && ((req == 0x01001F08U) || (req == 0x02001F08U)) &&
+                      ford_acc_off_sent && !cruise_engaged_prev;  // restore allowed only after off and cruise dropped
+  if (acc_off) {  // remember that openpilot turned 0x81F off so restore is permitted once PCM drops cruise
+    ford_acc_off_sent = true;
+  }
+  return acc_off || acc_on;
 }
 
 static bool ford_tx_hook(const CANPacket_t *msg) {
@@ -215,6 +355,29 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     if (violation) {
       tx = false;
     }
+  }
+
+  // TRON alpha longitudinal: store openpilot's synthetic lead request (0x540 on bus 3, never sent on CAN)
+  if (msg->addr == FORD_Lead_Request) {
+    const uint32_t range = ((uint32_t)msg->data[0] << 8U) | msg->data[1];       // Lead_Range (wire steps, 0.015625 m)
+    const uint32_t range_rate = ((uint32_t)msg->data[2] << 8U) | msg->data[3];  // Lead_RangeRate (wire steps)
+    const uint32_t azimuth = ((uint32_t)msg->data[4] << 8U) | msg->data[5];     // Lead_Azimuth (wire steps)
+    // Bytes 6-7 carry no signals and must stay zero
+    const bool unused_violation = (msg->data[6] != 0U) || (msg->data[7] != 0U);
+
+    ford_lead_valid = ford_lead_in_bounds(range, range_rate, azimuth) && !unused_violation;
+    ford_lead_range = range;
+    ford_lead_range_rate = range_rate;
+    ford_lead_azimuth = azimuth;
+    ford_lead_ts = microsecond_timer_get();
+    if (!ford_lead_valid) {
+      tx = false;
+    }
+  }
+
+  // TRON camera-side ACC cancel/restore on Personality_Data_FD1 (0x3E0, bus 2)
+  if (msg->addr == FORD_Personality_Data_FD1) {
+    tx = ford_acc_mode_tx(msg);
   }
 
   // Safety check for Steering_Data_FD1 button signals
@@ -350,12 +513,39 @@ static safety_config ford_init(uint16_t param) {
     {.msg = {{FORD_SteeringPinion_Data, 0, 8, 100U, .max_counter = 15U, .ignore_checksum = true}, { 0 }, { 0 }}},
   };
 
-  // TRON test branch: the lane messages are 16 bytes too, ACCDATA_3 and IPMA_Data stay the camera's
+  // TRON alpha longitudinal: ACCDATA_3 (0x18A, bus 2, 16 bytes) gates the synthetic lead on Pre-Collision Assist off
+  #define FORD_TRON_LONG_RX_CHECKS \
+    FORD_TRON_RX_CHECKS \
+    {.msg = {{FORD_ACCDATA_3, 2, 16, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_ACCDATA_2, 2, 16, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+
+  static RxCheck ford_tron_long_rx_checks[] = {
+    FORD_TRON_LONG_RX_CHECKS
+  };
+
+  static RxCheck ford_tron_long_rx_checks_pinion[] = {
+    FORD_TRON_LONG_RX_CHECKS
+    {.msg = {{FORD_SteeringPinion_Data, 0, 8, 100U, .max_counter = 15U, .ignore_checksum = true}, { 0 }, { 0 }}},
+  };
+
+  // TRON test branch: the lane messages are 16 bytes too, ACCDATA_3 and IPMA_Data stay the camera's;
+  // Personality_Data_FD1 on bus 2 cancels ACC via the camera when 0x083 sits on HS2
   static const CanMsg FORD_TRON_TX_MSGS[] = {
     {FORD_Steering_Data_FD1, 0, 8, .check_relay = false},
     {FORD_Steering_Data_FD1, 2, 8, .check_relay = false},
     {FORD_Lane_Assist_Data1, 0, 16, .check_relay = true},
     {FORD_LateralMotionControl2, 0, 16, .check_relay = true},
+    {FORD_Personality_Data_FD1, 2, 8, .check_relay = false},
+  };
+
+  // TRON alpha longitudinal: adds Lead_Request (0x540) on bus 3 (never transmitted on CAN)
+  static const CanMsg FORD_TRON_LONG_TX_MSGS[] = {
+    {FORD_Steering_Data_FD1, 0, 8, .check_relay = false},
+    {FORD_Steering_Data_FD1, 2, 8, .check_relay = false},
+    {FORD_Lane_Assist_Data1, 0, 16, .check_relay = true},
+    {FORD_LateralMotionControl2, 0, 16, .check_relay = true},
+    {FORD_Personality_Data_FD1, 2, 8, .check_relay = false},
+    {FORD_Lead_Request, 3, 8, .check_relay = false},
   };
 
   #define FORD_COMMON_TX_MSGS \
@@ -391,23 +581,39 @@ static safety_config ford_init(uint16_t param) {
     {FORD_LateralMotionControl, 0, 8, .check_relay = true},
   };
 
+  const uint16_t FORD_PARAM_LONGITUDINAL = 1;
   const uint16_t FORD_PARAM_CANFD = 2;
   const bool ford_canfd = GET_FLAG(param, FORD_PARAM_CANFD);
   const uint16_t FORD_PARAM_TRON = 4;  // TRON test branch
   const bool ford_tron = ford_canfd && GET_FLAG(param, FORD_PARAM_TRON);
+  ford_tron_longitudinal = false;
+  ford_lead_valid = false;
+  ford_lead_range = 0U;
+  ford_lead_range_rate = 0U;
+  ford_lead_azimuth = 0U;
+  ford_lead_ts = 0U;
+  ford_pca_off = false;
+  ford_pca_ts = 0U;
+  ford_lead_fallback = false;
+  ford_acc_off_sent = false;  // clear any prior 0x3E0 restore permission on mode init
+  ford_cmbb_latched = false;  // clear any FCW / CMBB latch on mode init
 
   safety_config ret;
   if (ford_canfd) {
     ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
 #ifdef ALLOW_DEBUG
-    const uint16_t FORD_PARAM_LONGITUDINAL = 1;
     if (GET_FLAG(param, FORD_PARAM_LONGITUDINAL)) {
       ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_TX_MSGS);
     }
 #endif
-    // TRON test branch: stock ACC only, outside ALLOW_DEBUG so it works on any panda build
+    // TRON test branch: outside ALLOW_DEBUG so stock ACC and alpha longitudinal work on any panda build
     if (ford_tron) {
-      ret = BUILD_SAFETY_CFG(ford_tron_rx_checks, FORD_TRON_TX_MSGS);
+      if (GET_FLAG(param, FORD_PARAM_LONGITUDINAL)) {
+        ret = BUILD_SAFETY_CFG(ford_tron_long_rx_checks, FORD_TRON_LONG_TX_MSGS);
+        ford_tron_longitudinal = true;
+      } else {
+        ret = BUILD_SAFETY_CFG(ford_tron_rx_checks, FORD_TRON_TX_MSGS);
+      }
     }
   } else {
     // BluePilot (bp-full): BluePilot's own bit, set only when the alpha longitudinal toggle is off;
@@ -423,7 +629,11 @@ static safety_config ford_init(uint16_t param) {
   // BluePilot: SP safety param (BP lateral, pinion source); the pinion RX check applies only when it is consumed
   if (ford_bp_init(current_safety_param_sp)) {
     if (ford_tron) {
-      SET_RX_CHECKS(ford_tron_rx_checks_pinion, ret);  // TRON test branch
+      if (ford_tron_longitudinal) {
+        SET_RX_CHECKS(ford_tron_long_rx_checks_pinion, ret);
+      } else {
+        SET_RX_CHECKS(ford_tron_rx_checks_pinion, ret);  // TRON test branch
+      }
     } else {
       SET_RX_CHECKS(ford_rx_checks_pinion, ret);
     }
@@ -435,6 +645,7 @@ const safety_hooks ford_hooks = {
   .init = ford_init,
   .rx = ford_rx_hook,
   .tx = ford_tx_hook,
+  .reply = ford_reply_hook,
   .get_counter = ford_get_counter,
   .get_checksum = ford_get_checksum,
   .compute_checksum = ford_compute_checksum,

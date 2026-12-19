@@ -195,8 +195,8 @@ static void can_rx(uint8_t can_number) {
     }
     can_set_checksum(&to_push);
 
-    // forwarding
-    int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
+    // safety hooks and the safety layer's reply, then forwarding
+    int bus_fwd_num = can_rx_safety(&to_push);
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
 
@@ -218,7 +218,6 @@ static void can_rx(uint8_t can_number) {
     body_can_rx(&to_push);
     #endif
 
-    safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
     ignition_can_hook(&to_push);
 
     led_set(LED_BLUE, true);

@@ -3,6 +3,7 @@ import unittest
 
 import opendbc.safety.tests.common as common
 from opendbc.car.structs import CarParams
+from opendbc.safety.tests.libsafety import libsafety_py
 class TestDefaultRxHookBase(common.SafetyTest):
   FWD_BUS_LOOKUP = {}
 
@@ -11,6 +12,10 @@ class TestDefaultRxHookBase(common.SafetyTest):
     for bus in range(4):
       for addr in self.SCANNED_ADDRS:
         self.assertTrue(self._rx(common.make_msg(bus, addr, 8)), f"failed RX {addr=}")
+
+  def test_reply_hook(self):
+    reply = libsafety_py.ffi.new("CANPacket_t *")
+    self.assertFalse(self.safety.safety_reply_hook(common.make_msg(1, 0x130, 64), reply))
 class TestNoOutput(TestDefaultRxHookBase):
   SAFETY_MODEL = CarParams.SafetyModel.noOutput
 
