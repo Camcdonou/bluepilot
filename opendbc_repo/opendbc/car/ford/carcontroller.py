@@ -18,6 +18,9 @@ VisualAlert = structs.CarControl.HUDControl.VisualAlert
 # TRON ACC cancel via Personality_Data_FD1 (0x3E0, feature 0x81F): restore window once PCM cruise drops
 ACC_RESTORE_MIN_FRAMES = round(0.20 / DT_CTRL)  # 0.20 s minimum so 0x18A's ~43 ms lag cannot cut restore short
 ACC_RESTORE_MAX_FRAMES = round(1.00 / DT_CTRL)  # 1.00 s cap on restore retries if camera does not ack
+# TRON cancel source: the HS2 ICBM daemon presses the real SCCM Cancel button (0x083 CcAslButtnCnclPress on HS2) for
+# an openpilot or lost-lead cancel; the camera 0x3E0 0x81F toggle is only a fallback held back for this grace window
+ACC_CANCEL_HS2_GRACE_FRAMES = round(0.40 / DT_CTRL)  # 0.40 s
 
 # TRON unibody platforms whose camera ACC calibration zeroes the low-speed distance-margin offset table
 # (Maverick, Bronco Sport, Mustang); body-on-frame platforms (F-150, Expedition, Super Duty) keep the offset
@@ -90,6 +93,7 @@ class CarController(CarControllerBase):
     self.engaged_last = False
     self.v_cruise_ramp: float | None = None  # camera's ramped internal set speed (m/s) when v_ego > v_cruise
     self.acc_restore_mode: int | None = None  # saved 0x81F value (1=Adaptive, 2=IACC) to restore after 0x3E0 cancel
+    self.acc_cancel_grace_frames = 0  # 100 Hz frames the HS2 SCCM Cancel press has been left to drop PCM ACC
     self.acc_cancel_frames = 0   # 100 Hz frames elapsed during current 0x3E0 cancel
     self.acc_restore_frames = 0  # 100 Hz frames elapsed during current 0x3E0 restore
     self.acc_stale_frames = 0    # 100 Hz frames PCM stayed engaged after a transient cancel stopped
@@ -276,11 +280,21 @@ class CarController(CarControllerBase):
   # ---------------------------------
   def tron_acc_cancel(self, CC, CS):
     can_sends = []
-    # openpilot cancel, lost-lead cancel, or MadsMainOffExt on HS2-SCCM cars asks to drop PCM ACC via camera 0x3E0
-    canceling = CC.cruiseControl.cancel or self.lost_lead_cancel or CS.bp_mads_main_off.cancel_acc
+    # openpilot cancel, lost-lead cancel, or MadsMainOffExt on HS2-SCCM cars asks to drop PCM ACC
+    hs2_cancel = bool(CC.cruiseControl.cancel or self.lost_lead_cancel)
+    mads_cancel = bool(CS.bp_mads_main_off.cancel_acc)
+    canceling = hs2_cancel or mads_cancel
     pcm_engaged = getattr(CS, "pcm_cruise_enabled", CS.out.cruiseState.enabled)  # raw PCM cruise state (0x165)
     acc_adaptive = getattr(CS, "acc_adaptive", False)  # camera adaptive cruise enabled (0x18A)
-    if canceling and pcm_engaged and (acc_adaptive or self.acc_restore_mode is not None):
+    # for an openpilot or lost-lead cancel the HS2 ICBM daemon presses the SCCM Cancel button (0x083 on HS2), which
+    # drops PCM ACC the way the driver's button does; hold the camera 0x3E0 0x81F toggle back as the fallback
+    if hs2_cancel and not mads_cancel and self.acc_restore_mode is None:
+      self.acc_cancel_grace_frames += 1
+      camera_cancel = self.acc_cancel_grace_frames > ACC_CANCEL_HS2_GRACE_FRAMES
+    else:
+      self.acc_cancel_grace_frames = 0
+      camera_cancel = canceling
+    if camera_cancel and pcm_engaged and (acc_adaptive or self.acc_restore_mode is not None):
       if self.acc_restore_mode is None:  # first frame of cancel: save whether driver had IACC (2) or Adaptive (1)
         self.acc_restore_mode = 2 if getattr(CS, "iacc_on", False) else 1
         self.acc_cancel_frames = 0

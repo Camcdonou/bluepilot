@@ -1541,6 +1541,7 @@ class TestCliFlagsAndDebug(unittest.TestCase):
         self.assertEqual(a.auto_resume, cfg.enable_auto_resume)
         self.assertEqual(a.saved_restore, cfg.enable_saved_restore)
         self.assertEqual(a.dynamic_gap, cfg.enable_dynamic_gap)
+        self.assertEqual(a.cancel_button, cfg.enable_cancel_button)
         self.assertTrue(a.dashcam_lock)
         self.assertFalse(a.debug)
 
@@ -1554,6 +1555,7 @@ class TestCliFlagsAndDebug(unittest.TestCase):
             ("auto-resume", "auto_resume"),
             ("saved-restore", "saved_restore"),
             ("dynamic-gap", "dynamic_gap"),
+            ("cancel-button", "cancel_button"),
             ("dashcam-lock", "dashcam_lock"),
             ("debug", "debug"),
         ]
@@ -1789,6 +1791,64 @@ class TestAuditHardening(unittest.TestCase):
         self.assertEqual(d._fmt_v_target(True, 255.0), "1/-")
         self.assertEqual(d._fmt_v_target(False, 255.0), "0/-")
         self.assertEqual(d._fmt_v_target(True, 35.0 * d.MPH_TO_MS), "1/35")
+
+
+class TestCancelButton(unittest.TestCase):
+    """Openpilot cancel / Ford lost-lead latch -> SCCM Cancel press on HS2 (0x083 CcAslButtnCnclPress)."""
+
+    @staticmethod
+    def _ctrl(enabled: bool = True) -> d.CancelButtonController:
+        return d.CancelButtonController(d.DaemonConfig(enable_cancel_button=enabled))
+
+    def test_cancel_pressed_once_per_retry_while_pcm_engaged(self) -> None:
+        c = self._ctrl()
+        cmd = c.step(make_snap(now=1.0, cancel_requested=True))
+        self.assertIsNotNone(cmd)
+        self.assertEqual((cmd.button, cmd.source, cmd.reason), ("cancel", "openpilot", "op_cancel:cc_cancel"))
+        self.assertIsNone(c.step(make_snap(now=1.3, cancel_requested=True)))  # inside the retry window
+        self.assertIsNotNone(c.step(make_snap(now=1.5, cancel_requested=True)))  # retried after 0.5 s
+        # PCM dropped cruise: silent, and the episode re-arms
+        self.assertIsNone(c.step(make_snap(now=2.1, cruise_enabled=False, cancel_requested=True)))
+        self.assertIsNotNone(c.step(make_snap(now=2.2, cancel_requested=True)))
+
+    def test_longitudinal_lost_also_presses_cancel(self) -> None:
+        c = self._ctrl()
+        cmd = c.step(make_snap(now=5.0, longitudinal_lost=True))
+        self.assertEqual(cmd.reason, "op_cancel:lost_lead")
+        self.assertEqual(cmd.button, "cancel")
+        self.assertIsNone(c.step(make_snap(now=5.6, cruise_enabled=False, longitudinal_lost=True)))
+
+    def test_off_by_default_and_idle_is_silent(self) -> None:
+        self.assertIsNone(self._ctrl(enabled=False).step(make_snap(cancel_requested=True)))
+        self.assertIsNone(self._ctrl().step(make_snap(cancel_requested=False)))
+        self.assertIsNone(self._ctrl().step(make_snap(now=1.0, v_mph=0.0, cruise_enabled=False)))
+
+    def test_cancel_button_flag_parses(self) -> None:
+        p = d.build_arg_parser()
+        self.assertTrue(p.parse_args(["--cancel-button"]).cancel_button)
+        self.assertFalse(p.parse_args(["--no-cancel-button"]).cancel_button)
+        self.assertFalse(p.parse_args([]).cancel_button)
+
+    def test_snapshot_carries_cancel_inputs_and_fails_safe_when_stale(self) -> None:
+        cs = SimpleNamespace(
+            vEgo=30.0 * d.MPH_TO_MS, standstill=False, gasPressed=False, brakePressed=False,
+            leftBlinker=False, rightBlinker=False, longitudinalLost=True,
+            cruiseState=SimpleNamespace(enabled=True, available=True, standstill=False, speedCluster=30.0 * d.MPH_TO_MS),
+        )
+        cc = SimpleNamespace(cruiseControl=SimpleNamespace(resume=False, cancel=True))
+        lp_sp = SimpleNamespace(smartCruiseControl=SimpleNamespace(
+            map=SimpleNamespace(enabled=False, active=False, vTarget=0.0),
+            vision=SimpleNamespace(enabled=False, active=False, vTarget=0.0, currentLateralAccel=0.0)))
+        rs = SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0, vLead=0.0))
+        fr = d.CerealFreshness()
+        for svc in ("carState", "carControl", "longitudinalPlanSP", "radarState"):
+            fr.mark_updated(svc, 10.0)
+        snap = d.build_snapshot_from_cereal(10.1, cs, cc, lp_sp, rs, fr, 30, 0, False, 0, ())
+        self.assertTrue(snap.cancel_requested)
+        self.assertTrue(snap.longitudinal_lost)
+        snap_stale = d.build_snapshot_from_cereal(11.2, cs, cc, lp_sp, rs, fr, 30, 0, False, 0, ())
+        self.assertFalse(snap_stale.cancel_requested)
+        self.assertFalse(snap_stale.longitudinal_lost)
 
 
 if __name__ == "__main__":

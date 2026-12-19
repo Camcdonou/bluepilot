@@ -237,7 +237,8 @@ class TestFordTronLongitudinal(unittest.TestCase):
         else:
           self.assertAlmostEqual(az, 0.0, delta=1e-3)
 
-        # PCA turned on while longActive triggers lost_lead_cancel -> 0x3E0 0x81F=0 and CS.longitudinalLost
+        # PCA turned on while longActive triggers lost_lead_cancel -> CS.longitudinalLost; the HS2 ICBM daemon presses
+        # the real SCCM Cancel button, so the camera 0x3E0 0x81F=0 fallback is only sent after the 0.40 s grace
         frames_pca_on = [
           CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
           CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 1, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
@@ -245,10 +246,16 @@ class TestFordTronLongitudinal(unittest.TestCase):
         CI.update([(110_000_000, frames_pca_on)])
         _, sends = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 110_000_000)
         self.assertTrue(CI.CC.lost_lead_cancel)
-        acc_mode_msgs = [m for m in sends if m[0] == 0x3E0 and m[2] == 2]
-        self.assertEqual(len(acc_mode_msgs), 1)
+        self.assertEqual([m for m in sends if m[0] == 0x3E0 and m[2] == 2], [])
+        acc_mode_msgs = []
+        for i in range(1, 60):
+          t_us = 110_000_000 + i * 10_000_000
+          CI.update([(t_us, frames_pca_on)])
+          _, sends = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, t_us)
+          acc_mode_msgs += [m for m in sends if m[0] == 0x3E0 and m[2] == 2]
+        self.assertGreaterEqual(len(acc_mode_msgs), 4)
         self.assertEqual(acc_mode_msgs[0][1][:4], b"\x08\x1f\x00\x00")
-        CS_out2, _ = CI.update([(120_000_000, frames_pca_on)])
+        CS_out2, _ = CI.update([(110_000_000 + 60 * 10_000_000, frames_pca_on)])
         self.assertTrue(CS_out2.longitudinalLost)
         self.assertTrue(CS_out2.carNotReady)
 

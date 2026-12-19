@@ -349,6 +349,9 @@ class VehicleSnapshot:
     wiper_stat: int = 0
     # Physical steering-wheel buttons observed on /dev/ttyACM0 RX this tick
     physical_rx_buttons: tuple[str, ...] = ()
+    # openpilot cancel request (carControl.cruiseControl.cancel) and Ford lost-lead latch (carState.longitudinalLost)
+    cancel_requested: bool = False
+    longitudinal_lost: bool = False
 
 
 @dataclasses.dataclass
@@ -384,6 +387,9 @@ class DaemonConfig:
     enable_auto_resume: bool = False
     enable_saved_restore: bool = False
     enable_dynamic_gap: bool = False
+    enable_cancel_button: bool = False
+    # Cancel button retry cadence while openpilot asks to cancel and PCM ACC is still engaged (s)
+    cancel_retry_s: float = 0.5
     # B4 saved-speed restore tuning
     saved_restore_min_gap_mph: int = 2
     saved_restore_expiry_s: float = 180.0
@@ -1554,6 +1560,42 @@ class DashcamLock:
         return self.transport.step(snap)
 
 
+class CancelButtonController:
+    """Press the real SCCM Cancel button on HS2 while openpilot asks to cancel.
+
+    TRON cars keep the SCCM on HS2, so openpilot's own 0x083 cancel frames (sent on the comma's FD buses) never reach
+    the PCM and the car controller falls back to the camera 0x3E0 0x81F toggle. With the ICBM tap attached this presses
+    the same Cancel bit the steering wheel sends (0x083 CcAslButtnCnclPress): one pulse per cancel_retry_s while
+    carControl.cruiseControl.cancel is up or the Ford lost-lead latch (carState.longitudinalLost) is set and the PCM
+    still reports cruise engaged. The pulse is phase-locked by send_button() and aborts on any physical button press.
+    """
+
+    def __init__(self, cfg: DaemonConfig):
+        self.cfg = cfg
+        self.last_tx_t: float = -1e9
+
+    def reset(self) -> None:
+        self.last_tx_t = -1e9
+
+    def step(self, snap: VehicleSnapshot) -> ActionCommand | None:
+        if not self.cfg.enable_cancel_button:
+            return None
+        if not snap.cruise_enabled or not (snap.cancel_requested or snap.longitudinal_lost):
+            self.last_tx_t = -1e9  # re-arm for the next cancel episode
+            return None
+        if (snap.now - self.last_tx_t) < self.cfg.cancel_retry_s:
+            return None
+        self.last_tx_t = snap.now
+        why = "lost_lead" if snap.longitudinal_lost else "cc_cancel"
+        return ActionCommand(
+            button="cancel",
+            reason=f"op_cancel:{why}",
+            target_mph=snap.cluster_mph,
+            saved_mph=snap.cluster_mph,
+            source="openpilot",
+        )
+
+
 def format_debug_transition(
     elapsed_s: float,
     prev_reason: str,
@@ -1648,6 +1690,8 @@ def build_snapshot_from_cereal(
         gap_popup_open=gap_popup_open if (gap_fresh or (dry_run and gap_bars > 0)) else False,
         wiper_stat=wiper_stat,
         physical_rx_buttons=tuple(phys_hits),
+        cancel_requested=bool(getattr(cc.cruiseControl, "cancel", False)) if cc_fresh else False,
+        longitudinal_lost=bool(getattr(cs, "longitudinalLost", False)) if cs_fresh else False,
     )
 
 
@@ -1714,6 +1758,7 @@ def run_daemon(args: argparse.Namespace) -> int:
         enable_auto_resume=args.auto_resume,
         enable_saved_restore=args.saved_restore,
         enable_dynamic_gap=args.dynamic_gap,
+        enable_cancel_button=args.cancel_button,
         gap_band_edges_mph=args.gap_band_edges,
         gap_band_bars=args.gap_band_bars,
     )
@@ -1722,6 +1767,7 @@ def run_daemon(args: argparse.Namespace) -> int:
         gap_ctrl = DynamicGapController(cfg)
     except ValueError as exc:
         raise SystemExit(f"Refusing to start: {exc}")
+    cancel_ctrl = CancelButtonController(cfg)
     link = SlcanHs2Link(port=port, dry_run=dry_run, delay_ms=args.delay_ms)
 
     running = True
@@ -1742,7 +1788,7 @@ def run_daemon(args: argparse.Namespace) -> int:
         f"[HS2-ICBM] Features: vtsc={cfg.enable_vtsc} mtsc={cfg.enable_mtsc} "
         f"leadPrebrake={cfg.enable_lead_prebrake} antiSurge={cfg.enable_antisurge} "
         f"autoResume={cfg.enable_auto_resume} savedRestore={cfg.enable_saved_restore} "
-        f"dynamicGap={cfg.enable_dynamic_gap} dashcamLock={args.dashcam_lock}",
+        f"dynamicGap={cfg.enable_dynamic_gap} cancelButton={cfg.enable_cancel_button} dashcamLock={args.dashcam_lock}",
         flush=True,
     )
 
@@ -1866,6 +1912,11 @@ def run_daemon(args: argparse.Namespace) -> int:
             tp_prev = transport.tx_rollback_state()
             cmd = dashcam_lock.step(snap)
             dec = transport.last_decision
+            # openpilot cancel / Ford lost-lead latch: press the SCCM Cancel button on HS2 when the transport is idle
+            if not dashcam_lock.dashcam and cmd.button is None:
+                cancel_cmd = cancel_ctrl.step(snap)
+                if cancel_cmd is not None:
+                    cmd = cancel_cmd
 
             if transport.events:
                 for ev in transport.events:
@@ -2048,6 +2099,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Restore pre-slowdown speed on Res after braking (default: off)")
     p.add_argument("--dynamic-gap", action=argparse.BooleanOptionalAction, default=False,
                    help="Dynamic ACC follow-gap switching via 0x18A + wipers + cut-in (default: off)")
+    p.add_argument("--cancel-button", action=argparse.BooleanOptionalAction, default=False,
+                   help="Press the SCCM Cancel button (0x083 on HS2) on an openpilot cancel or Ford lost-lead latch "
+                        "(default: off)")
     p.add_argument("--dashcam-lock", action=argparse.BooleanOptionalAction, default=True,
                    help="Obey BluePilot OpenpilotEnabledToggle dashcam switch (default: on)")
     p.add_argument("--op-enabled-param", default=OP_ENABLED_PARAM,

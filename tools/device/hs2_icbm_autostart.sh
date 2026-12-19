@@ -28,7 +28,7 @@ JSONL=${HS2_ICBM_JSONL:-/data/hs2_icbm_live.jsonl}
 ARCHIVE=${HS2_ICBM_ARCHIVE:-/data/hs2_icbm_logs}
 SUPLOG=${HS2_ICBM_SUPLOG:-/data/hs2_icbm_supervisor.log}
 KEEP=${HS2_ICBM_KEEP:-30}
-FLAGS=${HS2_ICBM_FLAGS:-"--live-tx --confirm-tx --vtsc --no-mtsc --lead-prebrake --antisurge --auto-resume --saved-restore --dynamic-gap --dashcam-lock --status-interval-s 5"}
+FLAGS=${HS2_ICBM_FLAGS:-"--live-tx --confirm-tx --vtsc --no-mtsc --lead-prebrake --antisurge --auto-resume --saved-restore --dynamic-gap --cancel-button --dashcam-lock --status-interval-s 5"}
 
 say() { echo "$(date -u +%FT%TZ) up=$(cut -d' ' -f1 /proc/uptime)s $*" >> "$SUPLOG"; }
 
