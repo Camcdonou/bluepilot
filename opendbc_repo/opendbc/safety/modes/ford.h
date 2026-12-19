@@ -55,6 +55,7 @@ static uint32_t ford_lead_azimuth = 0U;      // synthetic lead azimuth (wire ste
 static uint32_t ford_lead_ts = 0U;           // timestamp of last Lead_Request (us)
 static bool ford_pca_off = false;            // Pre-Collision Assist switched off (FcwMemStat_B_Actl == 0 in 0x18A)
 static uint32_t ford_pca_ts = 0U;            // timestamp of last ACCDATA_3 (0x18A) on bus 2 (us)
+static uint32_t ford_speed_ts = 0U;          // timestamp of last BrakeSysFeatures (0x415) speed frame on bus 0 (us)
 static bool ford_lead_fallback = false;      // 0x130..0x133 last slot occupied this cycle, so next frame up to 0x134 may carry the lead
 static bool ford_acc_off_sent = false;       // TRON camera ACC cancel (0x3E0 0x81F=0) sent; restore allowed once cruise drops
 static bool ford_cmbb_latched = false;       // FCW / CMBB (AEB) activity seen: synthetic lead refused until safety mode init
@@ -156,6 +157,7 @@ static void ford_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, FORD_BrakeSysFeatures, FORD_MAIN_BUS)) {
     // Signal: Veh_V_ActlBrk
     UPDATE_VEHICLE_SPEED(((msg->data[0] << 8) | msg->data[1]) * 0.01 * KPH_TO_MS);
+    ford_speed_ts = microsecond_timer_get();
   }
 
   // Check vehicle speed against a second source
@@ -245,6 +247,7 @@ static void ford_put_be16(uint8_t *data, uint32_t start, uint32_t value) {
 static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
   const uint32_t FORD_LEAD_REQUEST_TIMEOUT = 100000U;  // us (100 ms)
   const uint32_t FORD_PCA_TIMEOUT = 250000U;           // us (250 ms; 0x18A arrives every ~43 ms, gaps up to 200 ms)
+  const uint32_t FORD_SPEED_TIMEOUT = 250000U;         // us (250 ms; 0x415 arrives at 50 Hz)
   const uint32_t now_us = microsecond_timer_get();
 
   if (safety_get_ts_elapsed(now_us, ford_lead_ts) > FORD_LEAD_REQUEST_TIMEOUT) {
@@ -274,8 +277,11 @@ static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
   // Without controls_allowed, allow only a non-closing (parked) lead; with controls_allowed, keep replying while gas is
   // pressed (the driver's gas pedal overrides stock ACC)
   const bool parked = ford_lead_range_rate >= FORD_LEAD_STILL_RANGE_RATE;
-  // TRON hybrid: no synthetic lead above FORD_LEAD_MAX_SPEED, nor after any FCW / CMBB (AEB) activity
-  const bool speed_ok = vehicle_speed.max <= (int)(FORD_LEAD_MAX_SPEED * VEHICLE_SPEED_FACTOR);
+  // TRON hybrid: no synthetic lead above FORD_LEAD_MAX_SPEED, nor after any FCW / CMBB (AEB) activity. The speed
+  // sample must also be fresh: it zero-initialises on mode init and holds its last value if 0x415 stalls, so a stale
+  // sample would read as standstill and pass the ceiling
+  const bool speed_ok = (vehicle_speed.max <= (int)(FORD_LEAD_MAX_SPEED * VEHICLE_SPEED_FACTOR)) &&
+                        (safety_get_ts_elapsed(now_us, ford_speed_ts) <= FORD_SPEED_TIMEOUT);
   const bool lead_allowed = (controls_allowed || parked) && ford_tron_longitudinal && ford_pca_off &&
                             ford_lead_valid && slot_empty && speed_ok && !ford_cmbb_latched &&
                             ford_lead_in_bounds(ford_lead_range, ford_lead_range_rate, ford_lead_azimuth);
@@ -594,6 +600,7 @@ static safety_config ford_init(uint16_t param) {
   ford_lead_ts = 0U;
   ford_pca_off = false;
   ford_pca_ts = 0U;
+  ford_speed_ts = 0U;
   ford_lead_fallback = false;
   ford_acc_off_sent = false;  // clear any prior 0x3E0 restore permission on mode init
   ford_cmbb_latched = false;  // clear any FCW / CMBB latch on mode init

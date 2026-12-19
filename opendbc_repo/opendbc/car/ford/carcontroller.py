@@ -234,12 +234,6 @@ class CarController(CarControllerBase):
   def tron_lead(self, CC, CS):
     # TRON hybrid: the synthetic lead is only for the empty-road low-speed stop. Above LEAD_MAX_SPEED (23.5 mph, the
     # safety mode's ceiling) no Lead_Request is sent and the camera's stock ACC holds the driver's set speed (HS2 ICBM)
-    if CS.out.vEgo > LEAD_MAX_SPEED:
-      self.lead = None
-      self.lost_lead.update(False, CC.actuators.accel, CS.ford_accel, CS.out.vEgo, CS.out.cruiseState.speed, not CC.longActive)
-      return []
-
-    lead = None
     engaged = CC.enabled and CS.out.cruiseState.enabled and not CS.out.brakePressed
     # engaging slow behind a kept lead farther than the following gap for it: a new one is born in its place
     if engaged and not self.engaged_last and CS.out.vEgo < LOW_SPEED and not lead_holds(self.lead, CS.out.vEgo, CS.acc_gap):
@@ -250,6 +244,14 @@ class CarController(CarControllerBase):
     # mirror the camera's 0.1562 m/s^2 downward set-speed ramp so slowing from above set speed closes the lead
     self.v_cruise_ramp = ramp_set_speed(self.v_cruise_ramp, CS.out.vEgo, v_set, engaged, not CC.longActive)
     v_cruise = max(v_set, self.v_cruise_ramp)  # effective camera set speed (m/s)
+
+    if CS.out.vEgo > LEAD_MAX_SPEED:  # above the band: no lead, but keep the state above in sync for re-entry
+      self.lead = None
+      lost = self.lost_lead.update(False, CC.actuators.accel, CS.ford_accel, CS.out.vEgo, v_cruise, not CC.longActive)
+      self.lost_lead_cancel = (self.lost_lead_cancel or lost) and CS.out.cruiseState.enabled
+      return []
+
+    lead = None
     if CS.pca_off and CS.acc_adaptive and CS.acc_gap in FOLLOW_TABLE and not self.lost_lead_cancel:
       lead = lead_request(CC.actuators.accel, CS.out.vEgo, v_cruise, self.lead, CS.acc_gap, CS.gtw_unavailable,
                           not CC.longActive, engaged, self.CP.carFingerprint not in NO_DISTANCE_MARGIN_CARS)

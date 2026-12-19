@@ -37,6 +37,7 @@ LEAD_AZIMUTH = (7282, 9106)        # +/-0.35 rad (0.0003834 rad/step, offset -3.
 LEAD_MAX_SPEED = 10.5              # m/s (23.5 mph): above this no synthetic lead is replied
 LEAD_REQUEST_TIMEOUT = 100000      # us (100 ms)
 PCA_TIMEOUT = 250000               # us (250 ms)
+SPEED_TIMEOUT = 250000             # us (250 ms)
 class Buttons:
   CANCEL = 0
   RESUME = 1
@@ -573,6 +574,7 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
 
   def _lead_ready(self, lead=LEAD):
     self.safety.set_controls_allowed(True)
+    self._rx(self._speed_msg(0.0))
     self._rx(self._pca_msg(False))
     self.assertTrue(self._tx(self._lead_request_msg(*lead)))
 
@@ -621,6 +623,7 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
       msg = lead_packer.make_can_msg_safety("Lead_Request", 3, values)
       self.assertTrue(self._tx(msg))
       self.safety.set_controls_allowed(True)
+      self._rx(self._speed_msg(0.0))
       self._rx(self._pca_msg(False))
       self.assertTrue(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
 
@@ -762,6 +765,7 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
 
   def test_lead_needs_controls(self):
     self._rx(self._vehicle_moving_msg(0))
+    self._rx(self._speed_msg(0.0))
     self._rx(self._pca_msg(False))
     for range_rate in (LEAD_RANGE_RATE[0], 8191, 8192, 8193, LEAD_RANGE_RATE[1]):
       with self.subTest(range_rate=range_rate):
@@ -793,6 +797,30 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
     # replies resume once the speed sample window is back under the ceiling
     for _ in range(6):
       self._rx(self._speed_msg(LEAD_MAX_SPEED))
+    self.assertTrue(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
+
+  def test_lead_needs_fresh_speed(self):
+    # TRON hybrid: the ceiling needs a fresh BrakeSysFeatures (0x415) speed sample; a zero-initialised or stalled
+    # sample must fail closed instead of reading as standstill
+    t0 = 5000000
+    self.safety.set_timer(t0)
+    self.safety.set_controls_allowed(True)
+    self._rx(self._pca_msg(False))
+    self.assertTrue(self._tx(self._lead_request_msg(*self.LEAD)))
+    self.assertFalse(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])  # no speed frame seen yet
+
+    for age, fresh in ((0, True), (SPEED_TIMEOUT, True), (SPEED_TIMEOUT + 1, False)):
+      with self.subTest(age=age):
+        self._reset_safety_hooks()
+        self.safety.set_timer(t0)
+        self._lead_ready()
+        self.safety.set_timer(t0 + age)
+        self._rx(self._pca_msg(False))  # keep the PCA state fresh: only the speed sample ages
+        self.assertTrue(self._tx(self._lead_request_msg(*self.LEAD)))
+        self.assertEqual(fresh, self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
+
+    # a fresh speed frame restores replies after the sample stalled
+    self._rx(self._speed_msg(0.0))
     self.assertTrue(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
 
   def test_lead_fcw_latch(self):

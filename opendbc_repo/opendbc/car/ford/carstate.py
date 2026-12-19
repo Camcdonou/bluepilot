@@ -173,9 +173,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.acc_set_speed = rq_set_kph * CV.KPH_TO_MS if 0.0 < rq_set_kph < 255.0 else ret.cruiseState.speed  # m/s, fallback to display set speed
       # a hold isn't a cruise standstill: openpilot pulls away by moving its lead off, not with a resume press
       ret.cruiseState.standstill = False
-      # openpilot can't drive the truck with Pre-Collision Assist on or without a gap setting, so it doesn't engage
-      # (nor below BIRTH_SPEED with no lead kept: CarInterface.update)
-      ret.carNotReady = not self.pca_off or self.acc_gap not in FOLLOW_TABLE
+      # openpilot can't drive the truck with Pre-Collision Assist on, in Normal Cruise (no adaptive cruise), or without
+      # a gap setting, so it doesn't engage (nor below BIRTH_SPEED with no lead kept: CarInterface.update)
+      ret.carNotReady = not self.pca_off or not self.acc_adaptive or self.acc_gap not in FOLLOW_TABLE
 
     MadsCarState.update_mads(self, ret, can_parsers)
     self.bp.update(ret, ret_sp, cp, cp_cam)  # BluePilot (bp-full): cruise buttons, posted limit, hybrid values

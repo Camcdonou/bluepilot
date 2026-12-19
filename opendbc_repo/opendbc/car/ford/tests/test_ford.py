@@ -282,3 +282,41 @@ class TestFordTronLongitudinal(unittest.TestCase):
     }))]
     CI.update([(40_000_000, frames_trans)])
     self.assertAlmostEqual(CI.CS.ford_accel, 0.0, delta=0.02)
+
+  def test_tron_lead_band_boundary_state(self):
+    # above LEAD_MAX_SPEED no Lead_Request is sent, but the lead state keeps tracking so the band crossing is clean:
+    # engaged_last follows, the set-speed ramp mirror decays with the camera, and a latched cancel clears once cruise
+    # drops
+    from types import SimpleNamespace
+    from opendbc.car import DT_CTRL
+    from opendbc.car.ford.lead import SET_SPEED_RAMP_DECEL
+
+    CI = self._make_ci(CAR.FORD_MAVERICK_MK1_5, alpha_long=True)
+    ctrl = CI.CC
+    CC = SimpleNamespace(enabled=True, longActive=True, actuators=SimpleNamespace(accel=-0.5))
+
+    def cs(v_ego: float, cruise_enabled: bool = True):
+      out = SimpleNamespace(vEgo=v_ego, yawRate=0.0, brakePressed=False,
+                            cruiseState=SimpleNamespace(enabled=cruise_enabled, speed=10.0))
+      return SimpleNamespace(out=out, acc_set_speed=10.0, pca_off=True, acc_adaptive=True, acc_gap=3,
+                             gtw_unavailable=False, ford_accel=-0.5)
+
+    ctrl.engaged_last = False
+    ctrl.v_cruise_ramp = None
+    for _ in range(10):
+      self.assertEqual([], ctrl.tron_lead(CC, cs(15.0)))
+    self.assertTrue(ctrl.engaged_last)
+    self.assertAlmostEqual(ctrl.v_cruise_ramp, 15.0 - 9 * SET_SPEED_RAMP_DECEL * DT_CTRL, places=6)
+
+    ctrl.lost_lead_cancel = True
+    self.assertEqual([], ctrl.tron_lead(CC, cs(15.0)))
+    self.assertTrue(ctrl.lost_lead_cancel)  # still engaged: keep cancelling
+    ctrl.tron_lead(CC, cs(15.0, cruise_enabled=False))
+    self.assertFalse(ctrl.lost_lead_cancel)  # cruise dropped: latch clears
+
+    # re-entering the band keeps the tracked ramp and emits a Lead_Request again
+    ctrl.v_cruise_ramp = 15.0 - 9 * SET_SPEED_RAMP_DECEL * DT_CTRL
+    before = ctrl.v_cruise_ramp
+    msgs = ctrl.tron_lead(CC, cs(10.4))
+    self.assertEqual(len(msgs), 1)
+    self.assertAlmostEqual(ctrl.v_cruise_ramp, before - SET_SPEED_RAMP_DECEL * DT_CTRL, places=6)

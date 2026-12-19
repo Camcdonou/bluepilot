@@ -4,7 +4,8 @@ import numpy as np
 
 from opendbc.car import DT_CTRL
 from opendbc.car.ford.lead import (
-  AZIMUTH_MIN_SPEED, DISENGAGED_BIRTH_SPEED, GAP, MAX_AZIMUTH, PARK_HOLD_MARGIN, PARK_HOLD_MAX_OPENING,
+  AZIMUTH_MIN_SPEED, DISENGAGED_BIRTH_SPEED, GAP, LEAD_MAX_SPEED, MAX_AZIMUTH, MAX_RANGE, MAX_RANGE_RATE, MIN_RANGE,
+  MIN_RANGE_RATE, PARK_HOLD_MARGIN, PARK_HOLD_MAX_OPENING,
   PARK_MAX_CLOSING, BIRTH_HOLD, BIRTH_SPEED, FAR_RANGE, FOLLOW_CLOSING_BP,
   FOLLOW_RANGE_BP, FOLLOW_SPEED_BP, FOLLOW_TABLE, LOST_LEAD_ARMING_FRAMES, LOST_LEAD_FAST_FRAMES, LOST_LEAD_MARGIN,
   PARK_MARGIN, PULL_AWAY_SPEED, RANGE_RATE_OPEN_STEP, RANGE_RATE_STEP, SET_SPEED_RAMP_DECEL, STOP_RANGE,
@@ -257,6 +258,44 @@ class TestFordLead(unittest.TestCase):
     self.assertAlmostEqual(0.5 * 0.1 / AZIMUTH_MIN_SPEED * 10.0, lead_azimuth(10.0, 1.0, 0.1), places=6)
     self.assertEqual(MAX_AZIMUTH, lead_azimuth(40.0, 8.0, 0.5, orient=-1))
     self.assertEqual(-MAX_AZIMUTH, lead_azimuth(40.0, 8.0, 0.5, orient=1))
+
+  def test_low_speed_band_bounds(self):
+    # every lead the hybrid band can produce stays inside the safety mode's wire bounds: range 3.5..120 m, range rate
+    # max(-2.5, -v_ego)..+5 m/s, azimuth +/-0.349 rad
+    for gap in (1, 2, 3, 4):
+      for accel in (-3.5, -2.5, -1.5, -0.5, 0.0, 0.5, 2.0):
+        with self.subTest(gap=gap, accel=accel):
+          v_ego, lead = LEAD_MAX_SPEED, None
+          for _ in range(round(15 / DT_CTRL)):
+            v_ego = float(np.clip(v_ego + accel * DT_CTRL, 0.0, LEAD_MAX_SPEED))
+            lead = lead_request(accel, v_ego, 12.0, lead, gap)
+            if lead is None:
+              self.assertLess(v_ego, BIRTH_SPEED)
+              continue
+            self.assertGreaterEqual(lead.range, MIN_RANGE - 1e-9)
+            self.assertLessEqual(lead.range, MAX_RANGE + 1e-9)
+            self.assertGreaterEqual(lead.range_rate, max(MIN_RANGE_RATE, -v_ego) - 1e-9)
+            self.assertLessEqual(lead.range_rate, MAX_RANGE_RATE + 1e-9)
+            self.assertAlmostEqual(lead.v_ground, v_ego + lead.range_rate, places=6)
+            for orient in (-1, 0, 1):
+              for yaw_rate in (-0.5, 0.0, 0.5):
+                self.assertLessEqual(abs(lead_azimuth(lead.range, v_ego, yaw_rate, orient)), MAX_AZIMUTH + 1e-9)
+
+  def test_lost_lead_low_speed(self):
+    # inside the hybrid band the low-speed thresholds govern: a request above LOST_LEAD_LOW_SPEED_ACCEL (or above
+    # LOST_LEAD_LOW_SPEED_COAST from LOST_LEAD_COAST_SPEED while openpilot asks to slow) counts against the lead
+    arming = LOST_LEAD_ARMING_FRAMES
+    cases = {
+      '8 m/s, cruise at +1.0 while openpilot slows': ([(True, 1.0, 500)], {'accel': -1.0, 'v_ego': 8.0, 'v_cruise': 8.5},
+                                                     arming + LOST_LEAD_FAST_FRAMES - 2),
+      '8 m/s, cruise at -0.2': ([(True, -0.2, 500)], {'accel': -1.0, 'v_ego': 8.0, 'v_cruise': 8.5}, None),
+      'top of band, cruise at +0.6 while openpilot slows': ([(True, 0.6, 500)],
+                                                             {'accel': -1.0, 'v_ego': 10.4, 'v_cruise': 10.5},
+                                                             arming + LOST_LEAD_FAST_FRAMES - 2),
+    }
+    for name, (spells, kwargs, expected) in cases.items():
+      with self.subTest(case=name):
+        self.assertEqual(expected, first_lost(spells, **kwargs))
 
   def test_gtw_unavailable(self):
     for gap in (1, 2, 3, 4):
