@@ -838,6 +838,20 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
     self._lead_ready()
     self.assertTrue(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
 
+  def test_lead_refused_when_rx_checks_invalid(self):
+    # the rx checks lagging (safety_tick) must also refuse the lead: controls_allowed is already false then, but the
+    # parked branch would otherwise still let a synthetic lead out
+    t0 = 5000000
+    self.safety.set_timer(t0)
+    self._lead_ready()
+    self.assertTrue(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
+    # nothing received for 2 s -> safety_tick marks the rx checks invalid; fresh frames do not clear that by themselves
+    self.safety.set_timer(t0 + 2_000_000)
+    self.safety.safety_tick()
+    self.safety.set_controls_allowed(True)
+    self._lead_ready()
+    self.assertFalse(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
+
   def test_lead_cmbb_brake_latch(self):
     # a CMBB (AEB) brake or precharge request on ACCDATA_2 (0x187) extinguishes the lead until mode init
     for signal in ("CmbbBrkDecel_B_Rq", "CmbbBrkPrchg_D_Rq"):

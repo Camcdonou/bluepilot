@@ -282,8 +282,10 @@ static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
   // sample would read as standstill and pass the ceiling
   const bool speed_ok = (vehicle_speed.max <= (int)(FORD_LEAD_MAX_SPEED * VEHICLE_SPEED_FACTOR)) &&
                         (safety_get_ts_elapsed(now_us, ford_speed_ts) <= FORD_SPEED_TIMEOUT);
-  const bool lead_allowed = (controls_allowed || parked) && ford_tron_longitudinal && ford_pca_off &&
-                            ford_lead_valid && slot_empty && speed_ok && !ford_cmbb_latched &&
+  // fail closed while the rx checks are invalid (lagging / invalid required messages): controls_allowed is already
+  // false then, but the parked branch would otherwise still let a synthetic lead out
+  const bool lead_allowed = !safety_rx_checks_invalid && (controls_allowed || parked) && ford_tron_longitudinal &&
+                            ford_pca_off && ford_lead_valid && slot_empty && speed_ok && !ford_cmbb_latched &&
                             ford_lead_in_bounds(ford_lead_range, ford_lead_range_rate, ford_lead_azimuth);
   if (radar_frame && lead_allowed) {
     send_reply = true;
@@ -519,7 +521,10 @@ static safety_config ford_init(uint16_t param) {
     {.msg = {{FORD_SteeringPinion_Data, 0, 8, 100U, .max_counter = 15U, .ignore_checksum = true}, { 0 }, { 0 }}},
   };
 
-  // TRON alpha longitudinal: ACCDATA_3 (0x18A, bus 2, 16 bytes) gates the synthetic lead on Pre-Collision Assist off
+  // TRON alpha longitudinal: ACCDATA_3 (0x18A, bus 2, 16 bytes) gates the synthetic lead on Pre-Collision Assist off.
+  // ACCDATA_2 (0x187) is also an rx check: the safety only passes rx-checked frames to the rx hook, so it has to be
+  // listed for the CMBB latch to see it (a lagging 0x187 drops controls_allowed, which is fail-closed and fine on
+  // the Maverick where 0x187 runs at ~50 Hz)
   #define FORD_TRON_LONG_RX_CHECKS \
     FORD_TRON_RX_CHECKS \
     {.msg = {{FORD_ACCDATA_3, 2, 16, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
