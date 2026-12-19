@@ -352,6 +352,7 @@ class VehicleSnapshot:
     # openpilot cancel request (carControl.cruiseControl.cancel) and Ford lost-lead latch (carState.longitudinalLost)
     cancel_requested: bool = False
     longitudinal_lost: bool = False
+    op_engaged: bool = False  # carControl.enabled (openpilot engaged)
 
 
 @dataclasses.dataclass
@@ -390,6 +391,8 @@ class DaemonConfig:
     enable_cancel_button: bool = False
     # Cancel button retry cadence while openpilot asks to cancel and PCM ACC is still engaged (s)
     cancel_retry_s: float = 0.5
+    # how long an openpilot disengage (carControl.enabled true -> false) keeps a cc.cruiseControl.cancel eligible (s)
+    cancel_arm_s: float = 1.0
     # B4 saved-speed restore tuning
     saved_restore_min_gap_mph: int = 2
     saved_restore_expiry_s: float = 180.0
@@ -1565,22 +1568,36 @@ class CancelButtonController:
 
     TRON cars keep the SCCM on HS2, so openpilot's own 0x083 cancel frames (sent on the comma's FD buses) never reach
     the PCM and the car controller falls back to the camera 0x3E0 0x81F toggle. With the ICBM tap attached this presses
-    the same Cancel bit the steering wheel sends (0x083 CcAslButtnCnclPress): one pulse per cancel_retry_s while
-    carControl.cruiseControl.cancel is up or the Ford lost-lead latch (carState.longitudinalLost) is set and the PCM
-    still reports cruise engaged. The pulse is phase-locked by send_button() and aborts on any physical button press.
+    the same Cancel bit the steering wheel sends (0x083 CcAslButtnCnclPress): one pulse per cancel_retry_s while the
+    PCM still reports cruise engaged.
+
+    carControl.cruiseControl.cancel is also true whenever openpilot is simply not engaged while stock ACC is on (the
+    driver using ACC with openpilot idle / dashcam), so a plain cancel request is only honoured for cancel_arm_s after
+    an openpilot disengage edge (carControl.enabled true -> false). The Ford lost-lead latch (carState.longitudinalLost)
+    is unambiguous and always honoured. The pulse is phase-locked by send_button() and aborts on any physical button.
     """
 
     def __init__(self, cfg: DaemonConfig):
         self.cfg = cfg
         self.last_tx_t: float = -1e9
+        self.prev_engaged: bool = False
+        self.armed_until: float = -1e9
 
     def reset(self) -> None:
         self.last_tx_t = -1e9
+        self.prev_engaged = False
+        self.armed_until = -1e9
 
     def step(self, snap: VehicleSnapshot) -> ActionCommand | None:
         if not self.cfg.enable_cancel_button:
             return None
-        if not snap.cruise_enabled or not (snap.cancel_requested or snap.longitudinal_lost):
+        if snap.op_engaged:
+            self.prev_engaged = True
+        elif self.prev_engaged:  # openpilot just disengaged: its cancel request is aimed at the PCM cruise
+            self.prev_engaged = False
+            self.armed_until = snap.now + self.cfg.cancel_arm_s
+        eligible = snap.longitudinal_lost or (snap.cancel_requested and snap.now <= self.armed_until)
+        if not snap.cruise_enabled or not eligible:
             self.last_tx_t = -1e9  # re-arm for the next cancel episode
             return None
         if (snap.now - self.last_tx_t) < self.cfg.cancel_retry_s:
@@ -1692,6 +1709,7 @@ def build_snapshot_from_cereal(
         physical_rx_buttons=tuple(phys_hits),
         cancel_requested=bool(getattr(cc.cruiseControl, "cancel", False)) if cc_fresh else False,
         longitudinal_lost=bool(getattr(cs, "longitudinalLost", False)) if cs_fresh else False,
+        op_engaged=bool(getattr(cc, "enabled", False)) if cc_fresh else False,
     )
 
 

@@ -1800,16 +1800,21 @@ class TestCancelButton(unittest.TestCase):
     def _ctrl(enabled: bool = True) -> d.CancelButtonController:
         return d.CancelButtonController(d.DaemonConfig(enable_cancel_button=enabled))
 
-    def test_cancel_pressed_once_per_retry_while_pcm_engaged(self) -> None:
+    def test_cancel_pressed_on_openpilot_disengage_and_retried(self) -> None:
         c = self._ctrl()
-        cmd = c.step(make_snap(now=1.0, cancel_requested=True))
+        self.assertIsNone(c.step(make_snap(now=1.0, cancel_requested=False, op_engaged=True)))
+        cmd = c.step(make_snap(now=1.1, cancel_requested=True, op_engaged=False))  # disengage edge
         self.assertIsNotNone(cmd)
         self.assertEqual((cmd.button, cmd.source, cmd.reason), ("cancel", "openpilot", "op_cancel:cc_cancel"))
         self.assertIsNone(c.step(make_snap(now=1.3, cancel_requested=True)))  # inside the retry window
-        self.assertIsNotNone(c.step(make_snap(now=1.5, cancel_requested=True)))  # retried after 0.5 s
-        # PCM dropped cruise: silent, and the episode re-arms
-        self.assertIsNone(c.step(make_snap(now=2.1, cruise_enabled=False, cancel_requested=True)))
-        self.assertIsNotNone(c.step(make_snap(now=2.2, cancel_requested=True)))
+        self.assertIsNotNone(c.step(make_snap(now=1.6, cancel_requested=True)))  # retried after 0.5 s
+        self.assertIsNone(c.step(make_snap(now=2.2, cancel_requested=True)))  # 1.0 s arm window over
+
+    def test_idle_stock_acc_with_openpilot_off_never_presses(self) -> None:
+        # carControl.cruiseControl.cancel is true whenever openpilot is not engaged while stock ACC is on
+        c = self._ctrl()
+        for t in (1.0, 1.5, 2.0, 3.0):
+            self.assertIsNone(c.step(make_snap(now=t, cancel_requested=True, op_engaged=False)))
 
     def test_longitudinal_lost_also_presses_cancel(self) -> None:
         c = self._ctrl()
@@ -1835,7 +1840,7 @@ class TestCancelButton(unittest.TestCase):
             leftBlinker=False, rightBlinker=False, longitudinalLost=True,
             cruiseState=SimpleNamespace(enabled=True, available=True, standstill=False, speedCluster=30.0 * d.MPH_TO_MS),
         )
-        cc = SimpleNamespace(cruiseControl=SimpleNamespace(resume=False, cancel=True))
+        cc = SimpleNamespace(enabled=True, cruiseControl=SimpleNamespace(resume=False, cancel=True))
         lp_sp = SimpleNamespace(smartCruiseControl=SimpleNamespace(
             map=SimpleNamespace(enabled=False, active=False, vTarget=0.0),
             vision=SimpleNamespace(enabled=False, active=False, vTarget=0.0, currentLateralAccel=0.0)))
@@ -1846,9 +1851,11 @@ class TestCancelButton(unittest.TestCase):
         snap = d.build_snapshot_from_cereal(10.1, cs, cc, lp_sp, rs, fr, 30, 0, False, 0, ())
         self.assertTrue(snap.cancel_requested)
         self.assertTrue(snap.longitudinal_lost)
+        self.assertTrue(snap.op_engaged)
         snap_stale = d.build_snapshot_from_cereal(11.2, cs, cc, lp_sp, rs, fr, 30, 0, False, 0, ())
         self.assertFalse(snap_stale.cancel_requested)
         self.assertFalse(snap_stale.longitudinal_lost)
+        self.assertFalse(snap_stale.op_engaged)
 
 
 if __name__ == "__main__":
